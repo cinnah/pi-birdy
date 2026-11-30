@@ -703,7 +703,7 @@
   document.getElementById('reset').onclick = () => { pts = JSON.parse(JSON.stringify(DEFAULT_ROI)); hint.textContent = ''; draw(); };
 
   function refreshFrame() {
-    if (loading) return;  // don't pile up requests on a slow link
+    if (loading || document.hidden) return;  // don't pile up requests on a slow link, or fetch for a tab nobody looks at
     loading = true;
     const i = new Image();
     i.onload = () => { loading = false; img = i; lastFrameAt = Date.now(); draw(); };
