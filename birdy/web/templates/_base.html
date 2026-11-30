@@ -39,6 +39,7 @@
   }
   // One /status poll per page; pages listen for 'birdy:status' instead of polling again.
   async function poll() {
+    if (document.hidden) return;          // a tab nobody looks at asks the Pi nothing
     try {
       const s = await (await fetch('/status', {cache: 'no-store'})).json();
       lamp.dataset.state = s.state;
@@ -51,6 +52,7 @@
   }
   tick(); setInterval(tick, 1000);
   poll(); setInterval(poll, {{ poll_ms | default(3000) }});
+  document.addEventListener('visibilitychange', poll);
 })();
 </script>
 {% block scripts %}{% endblock %}

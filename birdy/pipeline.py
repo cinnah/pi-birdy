@@ -123,11 +123,7 @@ class Pipeline:
                 pred, dslr_path, dslr_box = self._classify_with_dslr(capture_id, path, captured_at, crop, cfg, manual, lux)
         except Exception:
             log.exception("classification failed for %s", path)
-            self._drop_dslr_frame(path)
-            try:
-                self._store.mark_error(capture_id)
-            except Exception:
-                log.exception("mark_error failed for capture %d; left pending", capture_id)
+            self._fail(capture_id, path)
             return
         try:
             self._store.store_verdict(
@@ -138,11 +134,7 @@ class Pipeline:
             )
         except Exception:
             log.exception("storing classification failed for capture %d", capture_id)
-            self._drop_dslr_frame(path)
-            try:
-                self._store.mark_error(capture_id)
-            except Exception:
-                log.exception("mark_error failed for capture %d; left pending", capture_id)
+            self._fail(capture_id, path)
             return
         # Visits writes the final columns (the visit's label), re-ranks publishing, and alerts
         # when the visit closes (see `tick`). A failure leaves the row for the unlabelled sweep.
@@ -156,6 +148,14 @@ class Pipeline:
             log.info("capture %d: bird=%s p=%.2f species=%s", capture_id, pred.is_bird, pred.confidence, final.species)
         else:
             log.info("capture %d: bird=%s p=%.2f", capture_id, pred.is_bird, pred.confidence)
+
+    def _fail(self, capture_id: int, path: Path) -> None:
+        """The row becomes `error` and a DSLR frame already taken for it is removed."""
+        self._drop_dslr_frame(path)
+        try:
+            self._store.mark_error(capture_id)
+        except Exception:
+            log.exception("mark_error failed for capture %d; left pending", capture_id)
 
     def _drop_dslr_frame(self, path: Path) -> None:
         """Remove the DSLR frame taken for this Pi photo when its row will not record it (the
@@ -346,7 +346,7 @@ class Pipeline:
         # Visits writes the final columns and re-ranks publishing for every species change (old and
         # new day; a renamed `auto` row loses its slot). Historical visits never alert.
         try:
-            changes = self.visits.photo_classified(self._store.get(c.id), live=False)
+            changes = self.visits.photo_classified(c, live=False)     # it re-reads the row itself
         except Exception:
             # The row keeps its previous final columns; the next resolve of its visit heals it.
             log.exception("visit update failed for capture %d", c.id)
@@ -366,7 +366,8 @@ class Pipeline:
         if not (v.is_bird or known):
             return clf.prediction(v, [], None)
         bgr = cv2.imread(str(self._store.photos_dir / c.dslr_path))
-        img = crop_rgb if bgr is None else species_crop(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), c.dslr_box)
+        # crop first: converting the whole 15 MP frame for a few hundred pixels is wasted work
+        img = crop_rgb if bgr is None else cv2.cvtColor(species_crop(bgr, c.dslr_box), cv2.COLOR_BGR2RGB)
         top, emb = clf.name(img)
         return clf.prediction(v, top, emb)
 

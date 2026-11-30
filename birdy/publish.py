@@ -251,7 +251,8 @@ class Publisher:
         """Apply `rank_day` to one species/day; caller holds `_lock`."""
         start, end = local_day_bounds(when)
         candidates = self._store.species_day_candidates(species, start, end)
-        desired = rank_day(candidates, self._store.manual_states(), PublishSettings.from_config(self._live.get()))
+        manual = {c.id: c.published for c in candidates if c.published in ("forced", "hidden")}
+        desired = rank_day(candidates, manual, PublishSettings.from_config(self._live.get()))
         changed = False
         for c in candidates:
             if desired[c.id] != c.published:

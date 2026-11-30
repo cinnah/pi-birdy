@@ -39,6 +39,17 @@ class Bank:
         """iNat id for a latin or common name, case-insensitive; None if unknown."""
         return self.index.get(name.strip().casefold())
 
+    def rows_for(self, ids: Iterable[int] | None) -> np.ndarray:
+        """Bank rows of these iNat ids, ascending (None = every row). Unknown ids are ignored."""
+        if ids is None:
+            return np.arange(len(self.ids))
+        return np.flatnonzero(np.isin(self.ids, np.fromiter((int(i) for i in ids), np.int64)))
+
+    def rows_emb(self, rows: np.ndarray) -> np.ndarray:
+        """The name embeddings of `rows`: the bank's own array for the whole bank, else a copy
+        (~35 MB for all 11k names, so callers keep it instead of slicing per photo)."""
+        return self.emb if len(rows) == len(self.ids) else self.emb[rows]
+
 
 def _name_index(ids: np.ndarray, latin: list[str], common: list[str]) -> dict[str, int]:
     idx: dict[str, int] = {}
@@ -89,11 +100,13 @@ def preprocess(img_rgb: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(x.transpose(2, 0, 1)[np.newaxis])
 
 
-def score_candidates(bank: Bank, cand_rows: np.ndarray, emb: np.ndarray) -> list[tuple[int, float]]:
-    """Softmax of logit_scale · E[cand] · emb over the candidate rows; [(bank row, p)] best first."""
+def score_candidates(bank: Bank, cand_rows: np.ndarray, emb: np.ndarray,
+                     cand_emb: np.ndarray | None = None) -> list[tuple[int, float]]:
+    """Softmax of logit_scale · E[cand] · emb over the candidate rows; [(bank row, p)] best first.
+    `cand_emb` is `bank.rows_emb(cand_rows)` when the caller already holds it."""
     if len(cand_rows) == 0:
         return []
-    logits = bank.logit_scale * (bank.emb[cand_rows] @ emb)
+    logits = bank.logit_scale * ((bank.emb[cand_rows] if cand_emb is None else cand_emb) @ emb)
     p = np.exp(logits - logits.max())
     p /= p.sum()
     order = np.argsort(p)[::-1]
@@ -120,16 +133,12 @@ class BioClipSpecies:
         d, bank_d = self._sess.get_outputs()[0].shape[-1], self.bank.emb.shape[1]
         if isinstance(d, int) and d != bank_d:
             raise ValueError(f"{model_path}: embedding size {d} but the bank has {bank_d}")
-        self._cand = np.arange(len(self.bank.ids))   # row indices into the bank
         self.set_candidates(None)
 
     def set_candidates(self, ids: Iterable[int] | None) -> int:
         """Restrict `top` to these iNat ids (None = whole bank). Unknown ids are ignored. Returns the count."""
-        if ids is None:
-            self._cand = np.arange(len(self.bank.ids))
-        else:
-            wanted = set(int(i) for i in ids)
-            self._cand = np.array([i for i, tid in enumerate(self.bank.ids) if int(tid) in wanted], dtype=np.int64)
+        self._cand = self.bank.rows_for(ids)             # row indices into the bank
+        self._cand_emb = self.bank.rows_emb(self._cand)
         return int(len(self._cand))
 
     @property
@@ -149,7 +158,7 @@ class BioClipSpecies:
             return [], None
         e = self.embed(img_rgb)
         out = []
-        for row, p in score_candidates(self.bank, cand, e)[:k]:
+        for row, p in score_candidates(self.bank, cand, e, self._cand_emb)[:k]:
             latin = self.bank.latin[row]
             out.append((SpeciesLabel(latin, self.bank.common[row] or latin), p))
         return out, e

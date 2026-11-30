@@ -39,7 +39,18 @@ class Change:
     captured_at: datetime
 
 
-def vote(embeddings: list[np.ndarray], bank: Bank, cand_rows: np.ndarray, threshold: float) -> Vote | None:
+@dataclass(frozen=True)
+class _Candidates:
+    """The current candidate names as the bank holds them, kept until the list or `[species]` changes."""
+
+    rows: np.ndarray                 # bank rows
+    emb: np.ndarray                  # their name embeddings [C, D]
+    names: list[str]                 # the name a capture's species is stored under, per candidate
+    where: dict[str, np.ndarray]     # name -> its positions in `names` (two taxa can share a common name)
+
+
+def vote(embeddings: list[np.ndarray], bank: Bank, cand_rows: np.ndarray, threshold: float,
+         cand_emb: np.ndarray | None = None) -> Vote | None:
     """Pooled (mean, renormalised) embedding scored over the candidates; None below `threshold`."""
     if not embeddings:
         return None
@@ -48,7 +59,7 @@ def vote(embeddings: list[np.ndarray], bank: Bank, cand_rows: np.ndarray, thresh
     if n == 0.0:
         return None
     pooled = pooled / n
-    scored = score_candidates(bank, cand_rows, pooled)
+    scored = score_candidates(bank, cand_rows, pooled, cand_emb)
     if not scored or scored[0][1] < threshold:
         return None
     row, p = scored[0]
@@ -72,6 +83,8 @@ class Visits:
         self._store, self._live, self._bank, self._list = store, live, bank, species_list
         self._notifier, self._publisher = notifier, publisher
         self._lock = threading.RLock()
+        self._cand: _Candidates | None = None
+        self._cand_key = None
 
     @property
     def species_list(self):
@@ -79,26 +92,40 @@ class Visits:
         return self._list
 
     # --- candidates ---------------------------------------------------------
-    def _cand_rows(self) -> np.ndarray:
-        if self._bank is None:
-            return np.array([], np.int64)
-        ids = self._list.candidates(self._live.get().species) if self._list is not None else None
-        if ids is None:
-            return np.arange(len(self._bank.ids))
-        return np.array([i for i, t in enumerate(self._bank.ids) if int(t) in ids], np.int64)
-
     def _name_of_row(self, row: int) -> str:
         return self._bank.common[row] or self._bank.latin[row]
 
-    def _score_all(self, embs: dict[int, np.ndarray], cand: np.ndarray) -> tuple[dict[int, np.ndarray], list[str]]:
-        """Every photo's own softmax over the candidates in one matmul: ({capture id: p per candidate}, candidate names)."""
-        if self._bank is None or len(cand) == 0 or not embs:
-            return {}, []
+    def _candidates(self) -> _Candidates:
+        """Rebuilt only when the species list's version or the `[species]` config changed (the
+        classifier's rule, `_refresh_candidates`): a resolve must not walk the 11k-name bank."""
+        cfg = self._live.get().species
+        # version is read before candidates(): a reload in between gives one redundant rebuild, never a stale set
+        key = (getattr(self._list, "version", None), cfg)
+        if self._cand is None or key != self._cand_key:
+            if self._bank is None:
+                rows = np.array([], np.int64)
+                emb = np.zeros((0, 0), np.float32)
+            else:
+                rows = self._bank.rows_for(self._list.candidates(cfg) if self._list is not None else None)
+                emb = self._bank.rows_emb(rows)
+            names = [self._name_of_row(r) for r in rows.tolist()]
+            where: dict[str, list[int]] = {}
+            for i, n in enumerate(names):
+                where.setdefault(n, []).append(i)
+            self._cand = _Candidates(rows, emb, names, {n: np.array(ix) for n, ix in where.items()})
+            self._cand_key = key
+        return self._cand
+
+    @staticmethod
+    def _score_all(embs: dict[int, np.ndarray], cand: _Candidates, scale: float) -> dict[int, np.ndarray]:
+        """Every photo's own softmax over the candidates in one matmul: {capture id: p per candidate}."""
+        if len(cand.rows) == 0 or not embs:
+            return {}
         ids = list(embs)
-        logits = self._bank.logit_scale * (self._bank.emb[cand] @ np.stack([embs[i] for i in ids]).T)   # [C, M]
+        logits = scale * (cand.emb @ np.stack([embs[i] for i in ids]).T)   # [C, M]
         p = np.exp(logits - logits.max(axis=0, keepdims=True))
         p /= p.sum(axis=0, keepdims=True)
-        return {cid: p[:, j] for j, cid in enumerate(ids)}, [self._name_of_row(int(r)) for r in cand]
+        return {cid: p[:, j] for j, cid in enumerate(ids)}
 
     # --- entry points ----------------------------------------------------------
     def photo_classified(self, c: Capture, live: bool) -> list[Change]:
@@ -184,15 +211,17 @@ class Visits:
                 self._store.delete_visit(visit_id)
                 return []
             cfg = self._live.get()
-            cand = self._cand_rows()
+            cand = self._candidates()
             members = [p for p in photos if self._is_member(p)]
             member_ids = {p.id for p in members}
             embs = self._store.embeddings([p.id for p in members])
-            v = vote([embs[p.id] for p in members if p.id in embs], self._bank, cand, cfg.species.threshold) if self._bank is not None else None
+            v = (vote([embs[p.id] for p in members if p.id in embs], self._bank, cand.rows, cfg.species.threshold, cand.emb)
+                 if self._bank is not None else None)
             if v is None and (self._bank is None or not embs):
                 v = self._majority(members)
             vote_species, vote_p = (v.species, v.p) if v is not None else (None, None)
-            own_p, names = self._score_all(embs, cand)
+            own_p = self._score_all(embs, cand, self._bank.logit_scale) if self._bank is not None else {}
+            names = cand.names
             changes: list[Change] = []
             rerank: set[tuple[str, datetime]] = set()   # same name, new confidence: its day's ranking may move
             sync = False
@@ -214,7 +243,7 @@ class Visits:
                 elif p.manual_is_bird is True:
                     sp_conf = conf
                 else:
-                    sp_conf = self._p_for(probs, names, species, p)
+                    sp_conf = self._p_for(probs, cand.where, species, p)
                 # final first, publish state second (see resolve_single)
                 if (p.is_bird, p.species) != (is_bird, species) or p.species_confidence != sp_conf or p.confidence != conf:
                     if p.species == species and species is not None and p.species_confidence != sp_conf:
@@ -251,12 +280,10 @@ class Visits:
         return Vote(best, max(p.model_species_confidence or 0 for p in named if p.model_species == best))
 
     @staticmethod
-    def _p_for(probs: np.ndarray | None, names: list[str], species: str, p: Capture) -> float | None:
+    def _p_for(probs: np.ndarray | None, where: dict[str, np.ndarray], species: str, p: Capture) -> float | None:
         """The photo's own p for `species` (its own scoring), else its model's if it named that species."""
-        if probs is not None:
-            hits = [probs[i] for i, n in enumerate(names) if n == species]
-            if hits:
-                return float(max(hits))
+        if probs is not None and species in where:
+            return float(probs[where[species]].max())
         return p.model_species_confidence if p.model_species == species else None
 
     def _unpublish_non_bird(self, p: Capture, is_bird: bool, changes: list[Change]) -> bool:

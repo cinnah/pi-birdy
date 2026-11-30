@@ -331,7 +331,7 @@ def test_migration_adds_publish_columns_to_old_db(tmp_path):
     assert c.published is None and c.web_path is None
 
 
-def test_set_published_and_manual_states(store):
+def test_set_published(store):
     t = datetime(2026, 10, 4, 9, 0, tzinfo=timezone.utc)
     a = _bird(store, t, "Robin", 0.9)
     b = _bird(store, t + timedelta(minutes=1), "Robin", 0.8)
@@ -340,7 +340,6 @@ def test_set_published_and_manual_states(store):
     store.set_published(b, "forced")
     store.set_published(c, "hidden")
     assert [x.id for x in store.published()] == [b, a]          # newest first, hidden excluded
-    assert store.manual_states() == {b: "forced", c: "hidden"}
     store.set_published(a, None)
     assert store.get(a).published is None
     with pytest.raises(ValueError):

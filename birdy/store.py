@@ -679,31 +679,31 @@ class Store:
             self._conn.execute("UPDATE captures SET species_checked = 1, detector_checked = 1 WHERE id = ?", (capture_id,))
 
     def species_summary(self) -> list[SpeciesRow]:
+        """Per species: how many bird photos, first and last seen, and its best photo (highest
+        species_confidence, then newest), most recently seen species first. One query: this runs
+        on every page render, under the lock the pipeline writes through."""
         with self._lock:
-            groups = self._conn.execute(
-                "SELECT species, COUNT(*) AS n, MIN(captured_at) AS first_seen, MAX(captured_at) AS last_seen"
-                " FROM captures WHERE species IS NOT NULL AND is_bird = 1 GROUP BY species ORDER BY last_seen DESC"
+            rows = self._conn.execute(
+                "SELECT species, n, first_seen, last_seen, id, photo, thumb_path FROM ("
+                " SELECT species, id, thumb_path,"
+                "  CASE WHEN dslr_x IS NOT NULL OR dslr_main = 1 THEN dslr_path ELSE path END AS photo,"
+                "  COUNT(*) OVER w AS n, MIN(captured_at) OVER w AS first_seen, MAX(captured_at) OVER w AS last_seen,"
+                "  ROW_NUMBER() OVER (PARTITION BY species ORDER BY species_confidence DESC, captured_at DESC) AS rk"
+                " FROM captures WHERE species IS NOT NULL AND is_bird = 1 WINDOW w AS (PARTITION BY species)"
+                ") WHERE rk = 1 ORDER BY last_seen DESC"
             ).fetchall()
-            out = []
-            for g in groups:
-                best = self._conn.execute(
-                    "SELECT id, CASE WHEN dslr_x IS NOT NULL OR dslr_main = 1 THEN dslr_path ELSE path END AS photo, thumb_path"
-                    " FROM captures WHERE species = ? AND is_bird = 1"
-                    " ORDER BY species_confidence DESC, captured_at DESC LIMIT 1",
-                    (g["species"],),
-                ).fetchone()
-                out.append(
-                    SpeciesRow(
-                        species=g["species"],
-                        count=int(g["n"]),
-                        first_seen=_from_db_time(g["first_seen"]),
-                        last_seen=_from_db_time(g["last_seen"]),
-                        best_capture_id=int(best["id"]),
-                        best_path=best["photo"],
-                        best_thumb_path=best["thumb_path"],
-                    )
-                )
-        return out
+        return [
+            SpeciesRow(
+                species=r["species"],
+                count=int(r["n"]),
+                first_seen=_from_db_time(r["first_seen"]),
+                last_seen=_from_db_time(r["last_seen"]),
+                best_capture_id=int(r["id"]),
+                best_path=r["photo"],
+                best_thumb_path=r["thumb_path"],
+            )
+            for r in rows
+        ]
 
     def last_species(self) -> tuple[str, datetime] | None:
         with self._lock:
@@ -886,14 +886,6 @@ class Store:
                 "SELECT * FROM captures WHERE published IN ('auto', 'forced') ORDER BY captured_at DESC, id DESC"
             ).fetchall()
         return [_row_to_capture(r) for r in rows]
-
-    def manual_states(self) -> dict[int, str]:
-        """Manual overrides as {capture id: 'forced' | 'hidden'}."""
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT id, published FROM captures WHERE published IN ('forced', 'hidden')"
-            ).fetchall()
-        return {int(r["id"]): r["published"] for r in rows}
 
     def stale_web_paths(self) -> list[tuple[int, str]]:
         """Captures that still have a web copy but are no longer published."""

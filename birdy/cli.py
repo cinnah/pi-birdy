@@ -277,7 +277,7 @@ def cmd_classify(config: Config, image: str | None, capture_id: int | None = Non
             if frame is None:
                 print(f"cannot read {c.dslr_path}", file=sys.stderr)
                 return 1
-            dslr_img = species_crop(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB), c.dslr_box)
+            dslr_img = cv2.cvtColor(species_crop(frame, c.dslr_box), cv2.COLOR_BGR2RGB)
             print(f"capture {c.id} {c.dslr_path}: dslr crop {dslr_img.shape[1]}x{dslr_img.shape[0]} px around the bird")
         else:
             crop = crop_box(c.motion_box, config.motion.roi, config.camera.lores_size)
