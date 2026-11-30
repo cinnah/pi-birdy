@@ -74,6 +74,13 @@ _BACKLOG_SELECT = f"SELECT * FROM captures WHERE {_BACKLOG_WHERE} ORDER BY captu
 _BIRD_MEMBER = "(manual_is_bird = 1 OR (manual_is_bird IS NULL AND model_is_bird = 1))"
 VISIT_ALERT_STATES = ("pending", "sent", "skipped")
 
+_META_UPSERT = "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+
+
+def _check_alert(state: str) -> None:
+    if state not in VISIT_ALERT_STATES:
+        raise ValueError(f"bad visit alert state {state!r}")
+
 
 @dataclass(frozen=True)
 class Capture:
@@ -153,6 +160,18 @@ def _from_db_time(s: str) -> datetime:
     return datetime.fromisoformat(s)
 
 
+def _unbox(box: tuple[float, float, float, float] | None) -> tuple:
+    """A box's four column values (x, y, w, h); all NULL for no box."""
+    return (None, None, None, None) if box is None else box
+
+
+def _box(row: sqlite3.Row, prefix: str) -> tuple[float, float, float, float] | None:
+    """The box stored in the `<prefix>_x/y/w/h` columns; None when there is none."""
+    if row[f"{prefix}_x"] is None:
+        return None
+    return (row[f"{prefix}_x"], row[f"{prefix}_y"], row[f"{prefix}_w"], row[f"{prefix}_h"])
+
+
 def _row_to_capture(row: sqlite3.Row) -> Capture:
     return Capture(
         id=row["id"],
@@ -168,20 +187,20 @@ def _row_to_capture(row: sqlite3.Row) -> Capture:
         species_checked=bool(row["species_checked"]),
         published=row["published"],
         web_path=row["web_path"],
-        motion_box=None if row["motion_x"] is None else (row["motion_x"], row["motion_y"], row["motion_w"], row["motion_h"]),
+        motion_box=_box(row, "motion"),
         manual_is_bird=None if row["manual_is_bird"] is None else bool(row["manual_is_bird"]),
         manual_at=None if row["manual_at"] is None else _from_db_time(row["manual_at"]),
         model_is_bird=None if row["model_is_bird"] is None else bool(row["model_is_bird"]),
         model_species=row["model_species"],
         model_species_confidence=row["model_species_confidence"],
         det_confidence=row["det_confidence"],
-        det_box=None if row["det_x"] is None else (row["det_x"], row["det_y"], row["det_w"], row["det_h"]),
+        det_box=_box(row, "det"),
         visit_id=row["visit_id"],
         model_confidence=row["model_confidence"],
         manual_species=row["manual_species"],
         has_embedding=row["embedding"] is not None,
         dslr_path=row["dslr_path"],
-        dslr_box=None if row["dslr_x"] is None else (row["dslr_x"], row["dslr_y"], row["dslr_w"], row["dslr_h"]),
+        dslr_box=_box(row, "dslr"),
         dslr_main=bool(row["dslr_main"]),
     )
 
@@ -279,50 +298,62 @@ class Store:
             self._conn.execute("CREATE INDEX IF NOT EXISTS captures_published ON captures(published)")
             self._conn.execute("CREATE INDEX IF NOT EXISTS captures_visit ON captures(visit_id)")
 
+    # --- one-statement helpers (each takes the lock: never call one while holding it) ---------
+
+    def _write(self, sql: str, params=()) -> sqlite3.Cursor:
+        """One statement in its own transaction; the cursor carries rowcount/lastrowid."""
+        with self._lock, self._conn:
+            return self._conn.execute(sql, params)
+
+    def _one(self, sql: str, params=()) -> sqlite3.Row | None:
+        with self._lock:
+            return self._conn.execute(sql, params).fetchone()
+
+    def _rows(self, sql: str, params=()) -> list[sqlite3.Row]:
+        with self._lock:
+            return self._conn.execute(sql, params).fetchall()
+
+    def _captures(self, sql: str, params=()) -> list[Capture]:
+        return [_row_to_capture(r) for r in self._rows(sql, params)]
+
     # --- site -------------------------------------------------------------
 
     def set_site(self, name: str, lat: float | None, lon: float | None) -> None:
-        with self._lock, self._conn:
-            self._conn.execute(
-                "INSERT INTO site (id, name, lat, lon) VALUES (1, ?, ?, ?) "
-                "ON CONFLICT(id) DO UPDATE SET name = excluded.name, lat = excluded.lat, lon = excluded.lon",
-                (name, lat, lon),
-            )
+        self._write(
+            "INSERT INTO site (id, name, lat, lon) VALUES (1, ?, ?, ?) "
+            "ON CONFLICT(id) DO UPDATE SET name = excluded.name, lat = excluded.lat, lon = excluded.lon",
+            (name, lat, lon),
+        )
 
     def site(self) -> dict | None:
-        with self._lock:
-            row = self._conn.execute("SELECT name, lat, lon FROM site WHERE id = 1").fetchone()
+        row = self._one("SELECT name, lat, lon FROM site WHERE id = 1")
         return None if row is None else {"name": row["name"], "lat": row["lat"], "lon": row["lon"]}
 
     # --- meta -------------------------------------------------------------
 
-    def get_meta(self, key: str) -> str | None:
-        with self._lock:
-            row = self._conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+    def _meta_value(self, key: str) -> str | None:
+        """Read a meta key on the connection; the caller holds the lock."""
+        row = self._conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
         return None if row is None else row["value"]
 
+    def get_meta(self, key: str) -> str | None:
+        with self._lock:
+            return self._meta_value(key)
+
     def set_meta(self, key: str, value: str) -> None:
-        with self._lock, self._conn:
-            self._conn.execute(
-                "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                (key, value),
-            )
+        self._write(_META_UPSERT, (key, value))
 
     def reset_species_for_model(self, model_id: str) -> int:
         """A new species model: every uncorrected, classified bird gets its species re-run by the
         backfill (species_checked = 0). Returns how many rows were marked; 0 when the model is
         unchanged. One transaction, so a concurrent opener sees either the old or the new state."""
         with self._lock, self._conn:
-            row = self._conn.execute("SELECT value FROM meta WHERE key = 'species_model'").fetchone()
-            if row is not None and row["value"] == model_id:
+            if self._meta_value("species_model") == model_id:
                 return 0
             n = self._conn.execute(
                 "UPDATE captures SET species_checked = 0 WHERE status = 'done' AND is_bird = 1 AND manual_at IS NULL"
             ).rowcount
-            self._conn.execute(
-                "INSERT INTO meta (key, value) VALUES ('species_model', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                (model_id,),
-            )
+            self._conn.execute(_META_UPSERT, ("species_model", model_id))
         return int(n)
 
     def migrate_visits(self, gap_seconds: float) -> int:
@@ -339,8 +370,7 @@ class Store:
         left where they are.
         """
         with self._lock:
-            row = self._conn.execute("SELECT value FROM meta WHERE key = 'visits_version'").fetchone()
-            if row is not None and row["value"] == "1":
+            if self._meta_value("visits_version") == "1":
                 return 0
             dst = sqlite3.connect(self.data_dir / "birdy.db.bak-visits")
             try:
@@ -350,8 +380,7 @@ class Store:
                 dst.close()
             with self._conn:
                 self._conn.execute("BEGIN IMMEDIATE")
-                row = self._conn.execute("SELECT value FROM meta WHERE key = 'visits_version'").fetchone()
-                if row is not None and row["value"] == "1":
+                if self._meta_value("visits_version") == "1":
                     return 0
                 self._conn.execute(
                     "UPDATE captures SET model_is_bird = is_bird, model_confidence = confidence,"
@@ -385,10 +414,7 @@ class Store:
                     "UPDATE captures SET species_checked = 0"
                     " WHERE status = 'done' AND is_bird = 1 AND manual_at IS NULL AND embedding IS NULL"
                 )
-                self._conn.execute(
-                    "INSERT INTO meta (key, value) VALUES ('visits_version', '1')"
-                    " ON CONFLICT(key) DO UPDATE SET value = excluded.value"
-                )
+                self._conn.execute(_META_UPSERT, ("visits_version", "1"))
         self.migrated_visits = True
         return len(groups)
 
@@ -424,14 +450,12 @@ class Store:
         motion_box: tuple[float, float, float, float] | None = None,
     ) -> int:
         thumb = self._make_thumbnail(rel_path)
-        mx, my, mw, mh = motion_box if motion_box is not None else (None, None, None, None)
-        with self._lock, self._conn:
-            cur = self._conn.execute(
-                "INSERT INTO captures (captured_at, path, thumb_path, motion_score, status, motion_x, motion_y, motion_w, motion_h)"
-                " VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?)",
-                (_to_db_time(captured_at), str(rel_path), None if thumb is None else str(thumb), motion_score, mx, my, mw, mh),
-            )
-            return int(cur.lastrowid)
+        cur = self._write(
+            "INSERT INTO captures (captured_at, path, thumb_path, motion_score, status, motion_x, motion_y, motion_w, motion_h)"
+            " VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?)",
+            (_to_db_time(captured_at), str(rel_path), None if thumb is None else str(thumb), motion_score, *_unbox(motion_box)),
+        )
+        return int(cur.lastrowid)
 
     def update_classification(
         self,
@@ -443,16 +467,14 @@ class Store:
         det_confidence: float = 0.0,
         det_box: tuple[float, float, float, float] | None = None,
     ) -> None:
-        bx = (None, None, None, None) if det_box is None else det_box
         verdict = (int(is_bird), confidence, species, species_confidence)
-        with self._lock, self._conn:
-            self._conn.execute(
-                "UPDATE captures SET is_bird = ?, confidence = ?, species = ?, species_confidence = ?,"
-                " model_is_bird = ?, model_confidence = ?, model_species = ?, model_species_confidence = ?,"
-                " det_confidence = ?, det_x = ?, det_y = ?, det_w = ?, det_h = ?,"
-                " species_checked = 1, detector_checked = 1, status = 'done' WHERE id = ?",
-                (*verdict, *verdict, det_confidence, *bx, capture_id),
-            )
+        self._write(
+            "UPDATE captures SET is_bird = ?, confidence = ?, species = ?, species_confidence = ?,"
+            " model_is_bird = ?, model_confidence = ?, model_species = ?, model_species_confidence = ?,"
+            " det_confidence = ?, det_x = ?, det_y = ?, det_w = ?, det_h = ?,"
+            " species_checked = 1, detector_checked = 1, status = 'done' WHERE id = ?",
+            (*verdict, *verdict, det_confidence, *_unbox(det_box), capture_id),
+        )
 
     def store_verdict(
         self,
@@ -474,7 +496,6 @@ class Store:
         capture (None = leave the DSLR columns as they are); with a `dslr_box` the frame becomes the
         main photo and the thumbnail is remade from it; `dslr_main` does the same without a box (a photo
         taken by hand)."""
-        bx = (None, None, None, None) if det_box is None else det_box
         blob = None if embedding is None else np.asarray(embedding, np.float16).tobytes()
         # Outside the lock: decoding a 15 MP frame takes a moment.
         promoted = dslr_path is not None and (dslr_box is not None or dslr_main)
@@ -486,13 +507,12 @@ class Store:
                 " det_confidence = ?, det_x = ?, det_y = ?, det_w = ?, det_h = ?,"
                 " embedding = COALESCE(?, embedding), species_checked = 1, detector_checked = 1, status = 'done'"
                 " WHERE id = ?",
-                (int(is_bird), confidence, species, species_confidence, det_confidence, *bx, blob, capture_id),
+                (int(is_bird), confidence, species, species_confidence, det_confidence, *_unbox(det_box), blob, capture_id),
             )
             if dslr_path is not None:
-                dx = (None, None, None, None) if dslr_box is None else dslr_box
                 self._conn.execute(
                     "UPDATE captures SET dslr_path = ?, dslr_x = ?, dslr_y = ?, dslr_w = ?, dslr_h = ?, dslr_main = ? WHERE id = ?",
-                    (str(dslr_path), *dx, int(dslr_main), capture_id),
+                    (str(dslr_path), *_unbox(dslr_box), int(dslr_main), capture_id),
                 )
                 if new_thumb is not None:
                     row = self._conn.execute("SELECT thumb_path FROM captures WHERE id = ?", (capture_id,)).fetchone()
@@ -507,60 +527,48 @@ class Store:
         if not ids:
             return {}
         marks = ",".join("?" * len(ids))
-        with self._lock:
-            rows = self._conn.execute(
-                f"SELECT id, embedding FROM captures WHERE id IN ({marks}) AND embedding IS NOT NULL", ids
-            ).fetchall()
+        rows = self._rows(f"SELECT id, embedding FROM captures WHERE id IN ({marks}) AND embedding IS NOT NULL", ids)
         return {int(r["id"]): _from_blob(r["embedding"]) for r in rows}
 
     def write_final(
         self, capture_id: int, is_bird: bool, confidence: float | None, species: str | None, species_confidence: float | None
     ) -> None:
         """The final columns every reader uses (written by Visits: the visit's result, or the model's for a lone photo)."""
-        with self._lock, self._conn:
-            self._conn.execute(
-                "UPDATE captures SET is_bird = ?, confidence = ?, species = ?, species_confidence = ? WHERE id = ?",
-                (int(is_bird), confidence, species, species_confidence, capture_id),
-            )
+        self._write(
+            "UPDATE captures SET is_bird = ?, confidence = ?, species = ?, species_confidence = ? WHERE id = ?",
+            (int(is_bird), confidence, species, species_confidence, capture_id),
+        )
+
+    def _set_manual_where(self, column: str, key: int, is_bird: bool, species: str | None, when: str) -> None:
+        # `column` is "id" or "visit_id", never user input.
+        self._write(
+            f"UPDATE captures SET manual_is_bird = ?, manual_species = ?, manual_at = ? WHERE {column} = ?",
+            (int(is_bird), species, when, key),
+        )
+
+    def _clear_manual_where(self, column: str, key: int) -> None:
+        self._write(
+            f"UPDATE captures SET manual_is_bird = NULL, manual_species = NULL, manual_at = NULL WHERE {column} = ?", (key,)
+        )
 
     def set_manual(self, capture_id: int, *, is_bird: bool, species: str | None, at: datetime | None = None) -> None:
         """A person's correction on one photo (Visits copies it across the visit)."""
-        when = _to_db_time(at or datetime.now(timezone.utc))
-        with self._lock, self._conn:
-            self._conn.execute(
-                "UPDATE captures SET manual_is_bird = ?, manual_species = ?, manual_at = ? WHERE id = ?",
-                (int(is_bird), species, when, capture_id),
-            )
+        self._set_manual_where("id", capture_id, is_bird, species, _to_db_time(at or datetime.now(timezone.utc)))
 
     def set_manual_visit(self, visit_id: int, *, is_bird: bool, species: str | None, at: datetime) -> None:
         """The same correction on every photo of the visit (one UPDATE)."""
-        with self._lock, self._conn:
-            self._conn.execute(
-                "UPDATE captures SET manual_is_bird = ?, manual_species = ?, manual_at = ? WHERE visit_id = ?",
-                (int(is_bird), species, _to_db_time(at), visit_id),
-            )
+        self._set_manual_where("visit_id", visit_id, is_bird, species, _to_db_time(at))
 
     def clear_manual(self, visit_id: int) -> None:
         """Drop the correction on every photo of the visit."""
-        with self._lock, self._conn:
-            self._conn.execute(
-                "UPDATE captures SET manual_is_bird = NULL, manual_species = NULL, manual_at = NULL WHERE visit_id = ?",
-                (visit_id,),
-            )
+        self._clear_manual_where("visit_id", visit_id)
 
     def clear_manual_single(self, capture_id: int) -> None:
-        with self._lock, self._conn:
-            self._conn.execute(
-                "UPDATE captures SET manual_is_bird = NULL, manual_species = NULL, manual_at = NULL WHERE id = ?",
-                (capture_id,),
-            )
+        self._clear_manual_where("id", capture_id)
 
     def queue_embedding(self, capture_id: int) -> None:
         """Put a row without an embedding back in the species backlog (`species_checked = 0`)."""
-        with self._lock, self._conn:
-            self._conn.execute(
-                "UPDATE captures SET species_checked = 0 WHERE id = ? AND embedding IS NULL", (capture_id,)
-            )
+        self._write("UPDATE captures SET species_checked = 0 WHERE id = ? AND embedding IS NULL", (capture_id,))
 
     def mark_not_bird(self, capture_id: int) -> Capture | None:
         """A person says there is no bird: the row becomes a non-bird and leaves the gallery.
@@ -588,23 +596,20 @@ class Store:
 
     def clear_correction(self, capture_id: int) -> Capture | None:
         """Back to the model's verdict (from `model_*`); returns the restored row, or None if unknown."""
-        with self._lock, self._conn:
-            self._conn.execute(
-                "UPDATE captures SET is_bird = model_is_bird, confidence = model_confidence,"
-                " species = model_species, species_confidence = model_species_confidence,"
-                " manual_is_bird = NULL, manual_species = NULL, manual_at = NULL"
-                " WHERE id = ? AND manual_at IS NOT NULL",
-                (capture_id,),
-            )
+        self._write(
+            "UPDATE captures SET is_bird = model_is_bird, confidence = model_confidence,"
+            " species = model_species, species_confidence = model_species_confidence,"
+            " manual_is_bird = NULL, manual_species = NULL, manual_at = NULL"
+            " WHERE id = ? AND manual_at IS NOT NULL",
+            (capture_id,),
+        )
         return self.get(capture_id)
 
     def mark_error(self, capture_id: int) -> None:
-        with self._lock, self._conn:
-            self._conn.execute("UPDATE captures SET status = 'error' WHERE id = ?", (capture_id,))
+        self._write("UPDATE captures SET status = 'error' WHERE id = ?", (capture_id,))
 
     def get(self, capture_id: int) -> Capture | None:
-        with self._lock:
-            row = self._conn.execute("SELECT * FROM captures WHERE id = ?", (capture_id,)).fetchone()
+        row = self._one("SELECT * FROM captures WHERE id = ?", (capture_id,))
         return None if row is None else _row_to_capture(row)
 
     def _where(self, filter: str, species: str | None, visit: int | None = None) -> tuple[str, list]:
@@ -622,76 +627,61 @@ class Store:
         visit: int | None = None,
     ) -> list[Capture]:
         where, params = self._where(filter, species, visit)
-        with self._lock:
-            rows = self._conn.execute(
-                f"SELECT * FROM captures WHERE {where} ORDER BY captured_at DESC, id DESC LIMIT ? OFFSET ?",
-                (*params, limit, offset),
-            ).fetchall()
-        return [_row_to_capture(r) for r in rows]
+        return self._captures(
+            f"SELECT * FROM captures WHERE {where} ORDER BY captured_at DESC, id DESC LIMIT ? OFFSET ?",
+            (*params, limit, offset),
+        )
 
     def count(self, filter: str = "all", species: str | None = None, visit: int | None = None) -> int:
         where, params = self._where(filter, species, visit)
-        with self._lock:
-            return int(self._conn.execute(f"SELECT COUNT(*) FROM captures WHERE {where}", params).fetchone()[0])
+        return int(self._one(f"SELECT COUNT(*) FROM captures WHERE {where}", params)[0])
 
     def pending(self) -> list[Capture]:
-        with self._lock:
-            rows = self._conn.execute("SELECT * FROM captures WHERE status = 'pending' ORDER BY id").fetchall()
-        return [_row_to_capture(r) for r in rows]
+        return self._captures("SELECT * FROM captures WHERE status = 'pending' ORDER BY id")
 
     def count_pending(self) -> int:
-        with self._lock:
-            return int(self._conn.execute("SELECT COUNT(*) FROM captures WHERE status = 'pending'").fetchone()[0])
+        return int(self._one("SELECT COUNT(*) FROM captures WHERE status = 'pending'")[0])
 
     def count_dslr_shots(self, since: datetime) -> int:
         """Captures with a DSLR frame taken at or after `since` (the daily shutter cap)."""
-        with self._lock:
-            return int(self._conn.execute(
-                "SELECT COUNT(*) FROM captures WHERE dslr_path IS NOT NULL AND captured_at >= ?", (_to_db_time(since),)
-            ).fetchone()[0])
+        return int(self._one(
+            "SELECT COUNT(*) FROM captures WHERE dslr_path IS NOT NULL AND captured_at >= ?", (_to_db_time(since),)
+        )[0])
 
     def last_capture_at(self) -> datetime | None:
-        with self._lock:
-            row = self._conn.execute("SELECT MAX(captured_at) AS t FROM captures").fetchone()
+        row = self._one("SELECT MAX(captured_at) AS t FROM captures")
         return None if row["t"] is None else _from_db_time(row["t"])
 
     def count_classification_backlog(self) -> int:
-        with self._lock:
-            return int(self._conn.execute(_BACKLOG_COUNT).fetchone()[0])
+        return int(self._one(_BACKLOG_COUNT)[0])
 
     def classification_backlog(self, limit: int = 50) -> list[Capture]:
         """Classified rows a newer model hasn't seen (species or detector), newest first.
         Corrected rows never: re-running the models must not undo a person's correction."""
-        with self._lock:
-            rows = self._conn.execute(_BACKLOG_SELECT, (limit,)).fetchall()
-        return [_row_to_capture(r) for r in rows]
+        return self._captures(_BACKLOG_SELECT, (limit,))
 
     def unresolved_done(self, limit: int = 50) -> list[Capture]:
         """Classified rows Visits never labelled (a crash between `store_verdict` and resolve), oldest first."""
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM captures WHERE status = 'done' AND is_bird IS NULL ORDER BY id LIMIT ?", (limit,)
-            ).fetchall()
-        return [_row_to_capture(r) for r in rows]
+        return self._captures(
+            "SELECT * FROM captures WHERE status = 'done' AND is_bird IS NULL ORDER BY id LIMIT ?", (limit,)
+        )
 
     def mark_checked(self, capture_id: int) -> None:
-        with self._lock, self._conn:
-            self._conn.execute("UPDATE captures SET species_checked = 1, detector_checked = 1 WHERE id = ?", (capture_id,))
+        self._write("UPDATE captures SET species_checked = 1, detector_checked = 1 WHERE id = ?", (capture_id,))
 
     def species_summary(self) -> list[SpeciesRow]:
         """Per species: how many bird photos, first and last seen, and its best photo (highest
         species_confidence, then newest), most recently seen species first. One query: this runs
         on every page render, under the lock the pipeline writes through."""
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT species, n, first_seen, last_seen, id, photo, thumb_path FROM ("
-                " SELECT species, id, thumb_path,"
-                "  CASE WHEN dslr_x IS NOT NULL OR dslr_main = 1 THEN dslr_path ELSE path END AS photo,"
-                "  COUNT(*) OVER w AS n, MIN(captured_at) OVER w AS first_seen, MAX(captured_at) OVER w AS last_seen,"
-                "  ROW_NUMBER() OVER (PARTITION BY species ORDER BY species_confidence DESC, captured_at DESC) AS rk"
-                " FROM captures WHERE species IS NOT NULL AND is_bird = 1 WINDOW w AS (PARTITION BY species)"
-                ") WHERE rk = 1 ORDER BY last_seen DESC"
-            ).fetchall()
+        rows = self._rows(
+            "SELECT species, n, first_seen, last_seen, id, photo, thumb_path FROM ("
+            " SELECT species, id, thumb_path,"
+            "  CASE WHEN dslr_x IS NOT NULL OR dslr_main = 1 THEN dslr_path ELSE path END AS photo,"
+            "  COUNT(*) OVER w AS n, MIN(captured_at) OVER w AS first_seen, MAX(captured_at) OVER w AS last_seen,"
+            "  ROW_NUMBER() OVER (PARTITION BY species ORDER BY species_confidence DESC, captured_at DESC) AS rk"
+            " FROM captures WHERE species IS NOT NULL AND is_bird = 1 WINDOW w AS (PARTITION BY species)"
+            ") WHERE rk = 1 ORDER BY last_seen DESC"
+        )
         return [
             SpeciesRow(
                 species=r["species"],
@@ -706,28 +696,24 @@ class Store:
         ]
 
     def last_species(self) -> tuple[str, datetime] | None:
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT species, captured_at FROM captures WHERE species IS NOT NULL AND is_bird = 1"
-                " ORDER BY captured_at DESC LIMIT 1"
-            ).fetchone()
+        row = self._one(
+            "SELECT species, captured_at FROM captures WHERE species IS NOT NULL AND is_bird = 1"
+            " ORDER BY captured_at DESC LIMIT 1"
+        )
         return None if row is None else (row["species"], _from_db_time(row["captured_at"]))
 
     # --- visits -----------------------------------------------------------
 
     def create_visit(self, started_at: datetime, ended_at: datetime, alert: str = "pending") -> int:
-        if alert not in VISIT_ALERT_STATES:
-            raise ValueError(f"bad visit alert state {alert!r}")
-        with self._lock, self._conn:
-            cur = self._conn.execute(
-                "INSERT INTO visits (started_at, ended_at, alert) VALUES (?, ?, ?)",
-                (_to_db_time(started_at), _to_db_time(ended_at), alert),
-            )
-            return int(cur.lastrowid)
+        _check_alert(alert)
+        cur = self._write(
+            "INSERT INTO visits (started_at, ended_at, alert) VALUES (?, ?, ?)",
+            (_to_db_time(started_at), _to_db_time(ended_at), alert),
+        )
+        return int(cur.lastrowid)
 
     def get_visit(self, visit_id: int) -> Visit | None:
-        with self._lock:
-            row = self._conn.execute("SELECT * FROM visits WHERE id = ?", (visit_id,)).fetchone()
+        row = self._one("SELECT * FROM visits WHERE id = ?", (visit_id,))
         return None if row is None else _row_to_visit(row)
 
     def attach_to_visit(self, capture_id: int, visit_id: int, extend: bool = False) -> None:
@@ -745,38 +731,31 @@ class Store:
 
     def detach_from_visit(self, capture_id: int) -> None:
         """Take a photo out of its visit (visit_id = NULL); the visit's span is left as is."""
-        with self._lock, self._conn:
-            self._conn.execute("UPDATE captures SET visit_id = NULL WHERE id = ?", (capture_id,))
+        self._write("UPDATE captures SET visit_id = NULL WHERE id = ?", (capture_id,))
 
     def visit_photos(self, visit_id: int) -> list[Capture]:
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM captures WHERE visit_id = ? ORDER BY captured_at, id", (visit_id,)
-            ).fetchall()
-        return [_row_to_capture(r) for r in rows]
+        return self._captures("SELECT * FROM captures WHERE visit_id = ? ORDER BY captured_at, id", (visit_id,))
 
     def bird_members(self, visit_id: int) -> list[int]:
         """Ids of the visit's photos that count as a bird (a correction wins over the model)."""
-        with self._lock:
-            rows = self._conn.execute(
-                f"SELECT id FROM captures WHERE visit_id = ? AND {_BIRD_MEMBER} ORDER BY captured_at, id", (visit_id,)
-            ).fetchall()
+        rows = self._rows(
+            f"SELECT id FROM captures WHERE visit_id = ? AND {_BIRD_MEMBER} ORDER BY captured_at, id", (visit_id,)
+        )
         return [int(r["id"]) for r in rows]
 
     def visits_overlapping(self, start: datetime, end: datetime) -> list[Visit]:
         """Visits whose span touches [start, end], oldest id first."""
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM visits WHERE started_at <= ? AND ended_at >= ? ORDER BY id",
-                (_to_db_time(end), _to_db_time(start)),
-            ).fetchall()
+        rows = self._rows(
+            "SELECT * FROM visits WHERE started_at <= ? AND ended_at >= ? ORDER BY id",
+            (_to_db_time(end), _to_db_time(start)),
+        )
         return [_row_to_visit(r) for r in rows]
 
     def merge_visits(self, into: int, others: list[int], alert: str | None = None) -> None:
         """Move the photos of `others` into `into`, widen its span over theirs, delete them; `alert`,
         when given, becomes the merged visit's alert state in the same transaction."""
-        if alert is not None and alert not in VISIT_ALERT_STATES:
-            raise ValueError(f"bad visit alert state {alert!r}")
+        if alert is not None:
+            _check_alert(alert)
         others = [o for o in others if o != into]
         marks = ",".join("?" * len(others))
         with self._lock, self._conn:
@@ -797,35 +776,27 @@ class Store:
                 self._conn.execute("UPDATE visits SET alert = ? WHERE id = ?", (alert, into))
 
     def set_visit_result(self, visit_id: int, species: str | None, species_confidence: float | None) -> None:
-        with self._lock, self._conn:
-            self._conn.execute(
-                "UPDATE visits SET species = ?, species_confidence = ? WHERE id = ?",
-                (species, species_confidence, visit_id),
-            )
+        self._write(
+            "UPDATE visits SET species = ?, species_confidence = ? WHERE id = ?", (species, species_confidence, visit_id)
+        )
 
     def close_visit(self, visit_id: int) -> None:
-        with self._lock, self._conn:
-            self._conn.execute("UPDATE visits SET closed = 1 WHERE id = ?", (visit_id,))
+        self._write("UPDATE visits SET closed = 1 WHERE id = ?", (visit_id,))
 
     def set_visit_alert(self, visit_id: int, state: str) -> None:
-        if state not in VISIT_ALERT_STATES:
-            raise ValueError(f"bad visit alert state {state!r}")
-        with self._lock, self._conn:
-            self._conn.execute("UPDATE visits SET alert = ? WHERE id = ?", (state, visit_id))
+        _check_alert(state)
+        self._write("UPDATE visits SET alert = ? WHERE id = ?", (state, visit_id))
 
     def open_visits(self) -> list[Visit]:
-        with self._lock:
-            rows = self._conn.execute("SELECT * FROM visits WHERE closed = 0 ORDER BY ended_at, id").fetchall()
-        return [_row_to_visit(r) for r in rows]
+        return [_row_to_visit(r) for r in self._rows("SELECT * FROM visits WHERE closed = 0 ORDER BY ended_at, id")]
 
     def count_visits_with_species(self, species: str) -> int:
-        with self._lock:
-            # Only visits that still have a bird: one emptied by deletes (and never revisited) doesn't count.
-            return int(self._conn.execute(
-                "SELECT COUNT(*) FROM visits v WHERE v.species = ? AND EXISTS"
-                f" (SELECT 1 FROM captures WHERE captures.visit_id = v.id AND {_BIRD_MEMBER})",
-                (species,),
-            ).fetchone()[0])
+        # Only visits that still have a bird: one emptied by deletes (and never revisited) doesn't count.
+        return int(self._one(
+            "SELECT COUNT(*) FROM visits v WHERE v.species = ? AND EXISTS"
+            f" (SELECT 1 FROM captures WHERE captures.visit_id = v.id AND {_BIRD_MEMBER})",
+            (species,),
+        )[0])
 
     def delete_visit(self, visit_id: int) -> None:
         """Delete the visit row; its photos stay, with no visit."""
@@ -839,10 +810,9 @@ class Store:
         if not ids:
             return {}
         marks = ",".join("?" * len(ids))
-        with self._lock:
-            rows = self._conn.execute(
-                f"SELECT visit_id, COUNT(*) AS n FROM captures WHERE visit_id IN ({marks}) GROUP BY visit_id", ids
-            ).fetchall()
+        rows = self._rows(
+            f"SELECT visit_id, COUNT(*) AS n FROM captures WHERE visit_id IN ({marks}) GROUP BY visit_id", ids
+        )
         return {int(r["visit_id"]): int(r["n"]) for r in rows}
 
     # --- publishing -------------------------------------------------------
@@ -851,49 +821,41 @@ class Store:
         """Set the publish state (one of PUBLISHED_STATES); an unknown id is a silent no-op."""
         if state not in PUBLISHED_STATES:
             raise ValueError(f"bad published state {state!r}")
-        with self._lock, self._conn:
-            self._conn.execute("UPDATE captures SET published = ? WHERE id = ?", (state, capture_id))
+        self._write("UPDATE captures SET published = ? WHERE id = ?", (state, capture_id))
 
     def set_web_path(self, capture_id: int, web_path: str | None) -> None:
         """Record (or clear) the web-sized copy's relative path; an unknown id is a silent no-op."""
-        with self._lock, self._conn:
-            self._conn.execute("UPDATE captures SET web_path = ? WHERE id = ?", (web_path, capture_id))
+        self._write("UPDATE captures SET web_path = ? WHERE id = ?", (web_path, capture_id))
 
     def species_day_candidates(self, species: str, start: datetime, end: datetime) -> list[Capture]:
         """Classified birds of one species captured in [start, end), best confidence first."""
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM captures WHERE is_bird = 1 AND status = 'done' AND species = ?"
-                " AND captured_at >= ? AND captured_at < ? ORDER BY species_confidence DESC, id ASC",
-                (species, _to_db_time(start), _to_db_time(end)),
-            ).fetchall()
-        return [_row_to_capture(r) for r in rows]
+        return self._captures(
+            "SELECT * FROM captures WHERE is_bird = 1 AND status = 'done' AND species = ?"
+            " AND captured_at >= ? AND captured_at < ? ORDER BY species_confidence DESC, id ASC",
+            (species, _to_db_time(start), _to_db_time(end)),
+        )
 
     def species_days(self) -> list[tuple[str, datetime]]:
         """One (species, capture time) per species per local day, over classified birds with a species."""
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT species, MIN(captured_at) AS t FROM captures"
-                " WHERE is_bird = 1 AND status = 'done' AND species IS NOT NULL"
-                " GROUP BY species, date(captured_at, 'localtime') ORDER BY t, species"
-            ).fetchall()
+        rows = self._rows(
+            "SELECT species, MIN(captured_at) AS t FROM captures"
+            " WHERE is_bird = 1 AND status = 'done' AND species IS NOT NULL"
+            " GROUP BY species, date(captured_at, 'localtime') ORDER BY t, species"
+        )
         return [(r["species"], _from_db_time(r["t"])) for r in rows]
 
     def published(self) -> list[Capture]:
         """Captures on the gallery ('auto' or 'forced'), newest first."""
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM captures WHERE published IN ('auto', 'forced') ORDER BY captured_at DESC, id DESC"
-            ).fetchall()
-        return [_row_to_capture(r) for r in rows]
+        return self._captures(
+            "SELECT * FROM captures WHERE published IN ('auto', 'forced') ORDER BY captured_at DESC, id DESC"
+        )
 
     def stale_web_paths(self) -> list[tuple[int, str]]:
         """Captures that still have a web copy but are no longer published."""
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT id, web_path FROM captures WHERE web_path IS NOT NULL"
-                " AND (published IS NULL OR published = 'hidden') ORDER BY id"
-            ).fetchall()
+        rows = self._rows(
+            "SELECT id, web_path FROM captures WHERE web_path IS NOT NULL"
+            " AND (published IS NULL OR published = 'hidden') ORDER BY id"
+        )
         return [(int(r["id"]), r["web_path"]) for r in rows]
 
     def publish_stats(self, now: datetime | None = None, days: int = 30) -> dict:
@@ -910,10 +872,7 @@ class Store:
         The keys `total_birds` and `per_day[].birds` keep their names from when they counted photos.
         """
         now = (now or datetime.now(timezone.utc)).astimezone()
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT id, captured_at, species, visit_id FROM captures WHERE is_bird = 1 ORDER BY captured_at, id"
-            ).fetchall()
+        rows = self._rows("SELECT id, captured_at, species, visit_id FROM captures WHERE is_bird = 1 ORDER BY captured_at, id")
         today = now.date()
         per_day = {today - timedelta(days=i): 0 for i in range(days)}
         per_hour = [0] * 24
@@ -969,12 +928,11 @@ class Store:
         """
         now = now or datetime.now(timezone.utc)
         cutoff = _to_db_time(now - timedelta(days=older_than_days))
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT id, path, thumb_path, visit_id, dslr_path FROM captures"
-                " WHERE (is_bird = 0 OR status = 'error') AND published IS NULL AND manual_at IS NULL AND captured_at < ?",
-                (cutoff,),
-            ).fetchall()
+        rows = self._rows(
+            "SELECT id, path, thumb_path, visit_id, dslr_path FROM captures"
+            " WHERE (is_bird = 0 OR status = 'error') AND published IS NULL AND manual_at IS NULL AND captured_at < ?",
+            (cutoff,),
+        )
         visit_ids: list[int] = []
         for row in rows:
             self._delete_row_and_files(row["id"], row["path"], row["thumb_path"], row["dslr_path"])
@@ -1023,8 +981,7 @@ class Store:
 
     def _delete_row_and_files(self, capture_id: int, path: str, thumb_path: str | None, dslr_path: str | None = None) -> None:
         # Row first: an orphan file is harmless, a row without its file is a broken tile.
-        with self._lock, self._conn:
-            self._conn.execute("DELETE FROM captures WHERE id = ?", (capture_id,))
+        self._write("DELETE FROM captures WHERE id = ?", (capture_id,))
         files = [self.photos_dir / path, self.thumbs_dir / path]
         if thumb_path:
             files.append(self.thumbs_dir / thumb_path)
