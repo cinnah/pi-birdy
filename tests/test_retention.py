@@ -4,23 +4,15 @@ from datetime import datetime, timedelta, timezone
 
 import cv2
 import numpy as np
-import pytest
 
 from birdy.retention import RetentionJob, run_once
-from birdy.store import Store
+from tests.helpers import add_photo
 
 T0 = datetime(2026, 10, 3, 10, 0, tzinfo=timezone.utc)
 
 
-@pytest.fixture
-def store(tmp_path):
-    return Store(tmp_path / "data")
-
-
 def add_non_bird(store, when):
-    abs_path, rel = store.photo_path_for(when)
-    cv2.imwrite(str(abs_path), np.zeros((60, 80, 3), np.uint8))
-    cid = store.add_capture(when, rel, 100)
+    cid = add_photo(store, when)
     store.update_classification(cid, False, 0.1, None, None)
     return cid
 

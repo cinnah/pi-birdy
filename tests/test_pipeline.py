@@ -14,7 +14,7 @@ from birdy.dslr import DslrError
 from birdy.motion import BBox, roi_bbox
 from birdy.pipeline import MotionEvent, Pipeline
 from birdy.publish import Publisher
-from birdy.store import Store
+from tests.helpers import add_photo
 
 # Local-time aware: the fail_on filename below depends on local HHMMSS.
 T0 = datetime(2026, 10, 3, 10, 0).astimezone()
@@ -38,11 +38,6 @@ class FakeClassifier:
         return Prediction(is_bird=True, confidence=0.9)
 
 
-@pytest.fixture
-def store(tmp_path):
-    return Store(tmp_path / "data")
-
-
 def add(store, i):
     return add_at(store, T0.replace(minute=i))
 
@@ -53,10 +48,8 @@ def recent():
 
 
 def add_at(store, when):
-    abs_path, rel = store.photo_path_for(when)
-    cv2.imwrite(str(abs_path), np.zeros((60, 80, 3), np.uint8))
-    cid = store.add_capture(when, rel, 100)
-    return MotionEvent(capture_id=cid, path=abs_path, captured_at=when, motion_score=100)
+    cid = add_photo(store, when)
+    return MotionEvent(capture_id=cid, path=store.photo_path_for(when)[0], captured_at=when, motion_score=100)
 
 
 def wait_until(pred, timeout=3.0):
@@ -501,10 +494,8 @@ def test_failed_backfill_does_not_call_publisher(store, live):
 
 def add_with_box(store, i, box):
     when = T0.replace(minute=i)
-    abs_path, rel = store.photo_path_for(when)
-    cv2.imwrite(str(abs_path), np.zeros((60, 80, 3), np.uint8))
-    cid = store.add_capture(when, rel, 100, motion_box=box)
-    return MotionEvent(capture_id=cid, path=abs_path, captured_at=when, motion_score=100)
+    cid = add_photo(store, when, motion_box=box)
+    return MotionEvent(capture_id=cid, path=store.photo_path_for(when)[0], captured_at=when, motion_score=100)
 
 
 def test_live_capture_is_classified_on_its_motion_crop(store, live):

@@ -3,11 +3,10 @@ import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-import numpy as np
 import pytest
 
-from birdy.species import load_bank
 from birdy.species_list import LocalList, SpeciesList, fetch_species_counts, needs_refresh, parse_species_counts
+from tests.helpers import make_bank
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -70,12 +69,7 @@ def test_needs_refresh(change, expected):
 
 
 def bank_file(tmp_path):
-    p = tmp_path / "bank.npz"
-    np.savez(p, ids=np.array([13094, 12942, 1], np.int32),
-             latin=np.array(["Phoenicurus ochruros", "Erithacus rubecula", "Upupa epops"]),
-             common=np.array(["Black Redstart", "European Robin", "Eurasian Hoopoe"]),
-             emb=np.eye(3, 4, dtype=np.float16), logit_scale=np.float32(100.0), model=np.str_("x"), prompt=np.str_("p"))
-    return load_bank(p)
+    return make_bank(tmp_path, ids=(13094, 12942, 1))
 
 
 class Cfg:

@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 
 from birdy.publish import PublishSettings, Publisher, local_day_bounds, rank_day, rsync_command
-from birdy.store import Capture, Store
+from birdy.store import Capture
 
 T0 = datetime(2026, 10, 4, 9, 0, tzinfo=timezone.utc)
 S = PublishSettings(min_confidence=0.6, per_species_per_day=2)
@@ -94,11 +94,6 @@ def test_local_day_bounds(lisbon):
 
 
 # --- Publisher ----------------------------------------------------------------
-
-@pytest.fixture
-def store(tmp_path):
-    return Store(tmp_path / "data")
-
 
 def enabled(config, **kw):
     base = dict(enabled=True, host="gallery.example", user="birdy", remote_dir="/", site_id="home",

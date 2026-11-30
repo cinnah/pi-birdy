@@ -11,14 +11,8 @@ from birdy.dslr import (
     EXPOSURE_K_RANGE, TARGET_BRIGHTNESS, Dslr, DslrError, adapt_exposure_k, box_in_frame, dslr_rel, frame_brightness,
     pick_shutter, region_crop, search_tiles, species_crop,
 )
-from birdy.store import Store
 
 NOW = datetime(2026, 11, 24, 12, 0).astimezone()
-
-
-@pytest.fixture
-def store(tmp_path):
-    return Store(tmp_path / "data")
 
 
 class Runner:

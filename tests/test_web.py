@@ -12,18 +12,13 @@ from fastapi.testclient import TestClient
 from birdy.classifier import Prediction
 from birdy.config import load_config
 from birdy.notify import TelegramError
-from birdy.species import SpeciesLabel, load_bank
+from birdy.species import SpeciesLabel
 from birdy.state import RuntimeState
-from birdy.store import Store
 from birdy.visits import Visits
 from birdy.web.app import create_app
+from tests.helpers import add_photo, make_bank
 
 T0 = datetime(2026, 10, 3, 10, 0, tzinfo=timezone.utc)
-
-
-@pytest.fixture
-def store(tmp_path):
-    return Store(tmp_path / "data")
 
 
 @pytest.fixture
@@ -109,15 +104,6 @@ def notifier():
     return FakeNotifier()
 
 
-def _bank(tmp_path):
-    # unit vectors: row 0 = Black Redstart, row 1 = European Robin, row 2 = Eurasian Hoopoe
-    p = tmp_path / "bank.npz"
-    np.savez(p, ids=np.array([1, 2, 3], np.int32), latin=np.array(["Phoenicurus ochruros", "Erithacus rubecula", "Upupa epops"]),
-             common=np.array(["Black Redstart", "European Robin", "Eurasian Hoopoe"]), emb=np.eye(3, 4, dtype=np.float16),
-             logit_scale=np.float32(100.0), model=np.str_("x"), prompt=np.str_("p"))
-    return load_bank(p)
-
-
 class FakeVisitsList:
     """The species list `Visits` holds: whole bank as candidates, a 2-species local list."""
     version = 1
@@ -135,7 +121,7 @@ class FakeVisitsList:
 
 @pytest.fixture
 def visits(store, live, tmp_path, publisher):
-    return Visits(store, live, bank=_bank(tmp_path), species_list=FakeVisitsList(), notifier=None, publisher=publisher)
+    return Visits(store, live, bank=make_bank(tmp_path), species_list=FakeVisitsList(), notifier=None, publisher=publisher)
 
 
 @pytest.fixture
@@ -144,10 +130,7 @@ def client(store, state, live, config_path, classifier, notifier, visits):
 
 
 def add(store, i, is_bird):
-    when = T0 + timedelta(minutes=i)
-    abs_path, rel = store.photo_path_for(when)
-    cv2.imwrite(str(abs_path), np.full((60, 80, 3), 90, np.uint8))
-    cid = store.add_capture(when, rel, 100 + i)
+    cid = add_photo(store, T0 + timedelta(minutes=i), 100 + i, fill=90)
     store.update_classification(cid, is_bird, 0.9 if is_bird else 0.1, "Robin" if is_bird else None, 0.8 if is_bird else None)
     return store.get(cid)
 
@@ -236,9 +219,7 @@ def test_status_line_shows_local_time(client, store):
 
 
 def test_pending_tile_renders(client, store):
-    abs_path, rel = store.photo_path_for(T0)
-    cv2.imwrite(str(abs_path), np.full((60, 80, 3), 90, np.uint8))
-    store.add_capture(T0, rel, 100)
+    add_photo(store, T0, fill=90)
     r = client.get("/")
     assert r.status_code == 200
     assert ">pending<" in r.text
@@ -531,10 +512,7 @@ def test_classify_upload_non_bird(store, state, live, config_path):
 
 
 def test_species_labelled_non_bird_is_hidden(client, store):
-    when = T0
-    abs_path, rel = store.photo_path_for(when)
-    cv2.imwrite(str(abs_path), np.full((60, 80, 3), 90, np.uint8))
-    cid = store.add_capture(when, rel, 100)
+    cid = add_photo(store, T0, fill=90)
     store.update_classification(cid, False, 0.3, "Sparrow", 0.9)  # species label on a non-bird row
     index = client.get("/").text
     assert 'value="Sparrow"' not in index and "Sparrow (1)" not in index  # tile shows the label, dropdown doesn't
@@ -545,10 +523,7 @@ def test_species_labelled_non_bird_is_hidden(client, store):
 
 def test_status_last_species_returns_newest(client, store):
     add(store, 0, True)  # Robin at T0
-    when = T0 + timedelta(minutes=5)
-    abs_path, rel = store.photo_path_for(when)
-    cv2.imwrite(str(abs_path), np.full((60, 80, 3), 90, np.uint8))
-    cid = store.add_capture(when, rel, 100)
+    cid = add_photo(store, T0 + timedelta(minutes=5), fill=90)
     store.update_classification(cid, True, 0.9, "Blue Tit", 0.7)
     assert client.get("/status").json()["last_species"] == "Blue Tit"
 
@@ -1045,10 +1020,7 @@ def _e(i):
 
 def vadd(store, visits, seconds, *, bird=True, row=1, species="European Robin", p=0.7):
     """A classified photo through Visits (row 1 = European Robin in the test bank)."""
-    when = T0 + timedelta(seconds=seconds)
-    abs_path, rel = store.photo_path_for(when)
-    cv2.imwrite(str(abs_path), np.full((60, 80, 3), 90, np.uint8))
-    cid = store.add_capture(when, rel, 100)
+    cid = add_photo(store, T0 + timedelta(seconds=seconds), fill=90)
     store.store_verdict(cid, is_bird=bird, confidence=0.9 if bird else 0.1, species=species if bird else None,
                         species_confidence=p if bird else None, embedding=_e(row) if bird else None)
     visits.photo_classified(store.get(cid), live=False)

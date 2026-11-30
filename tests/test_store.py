@@ -7,11 +7,7 @@ import numpy as np
 import pytest
 
 from birdy.store import SpeciesRow, Store
-
-
-@pytest.fixture
-def store(tmp_path):
-    return Store(tmp_path / "data")
+from tests.helpers import add_photo
 
 
 def write_jpeg(path: Path, w=800, h=600):
@@ -20,9 +16,7 @@ def write_jpeg(path: Path, w=800, h=600):
 
 
 def add(store: Store, when: datetime, score=200) -> int:
-    abs_path, rel_path = store.photo_path_for(when)
-    write_jpeg(abs_path)
-    return store.add_capture(when, rel_path, score)
+    return add_photo(store, when, score, shape=(600, 800), fill=120)
 
 
 # Local-time aware, because photo paths use local time.

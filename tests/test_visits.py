@@ -6,21 +6,11 @@ import cv2
 import numpy as np
 import pytest
 
-from birdy.species import Bank, load_bank
-from birdy.store import Store
 from birdy.visits import ALERT_AFTER, KEEP_OWN, Visits, final_label, vote
+from tests.helpers import add_photo, make_bank
 
 T0 = datetime(2026, 11, 7, 9, 0, tzinfo=timezone.utc)
 D = 4
-
-
-def bank(tmp_path) -> Bank:
-    # unit vectors: row 0 = Black Redstart (e1), row 1 = Robin (e2), row 2 = Hoopoe (e3)
-    p = tmp_path / "bank.npz"
-    np.savez(p, ids=np.array([1, 2, 3], np.int32), latin=np.array(["Phoenicurus ochruros", "Erithacus rubecula", "Upupa epops"]),
-             common=np.array(["Black Redstart", "European Robin", "Eurasian Hoopoe"]), emb=np.eye(3, D, dtype=np.float16),
-             logit_scale=np.float32(100.0), model=np.str_("x"), prompt=np.str_("p"))
-    return load_bank(p)
 
 
 def e(i, noise=0.0):
@@ -46,19 +36,12 @@ class FakePublisher:
 
 
 @pytest.fixture
-def store(tmp_path): return Store(tmp_path / "data")
-
-
-@pytest.fixture
 def visits(store, live, tmp_path):
-    return Visits(store, live, bank=bank(tmp_path), species_list=FakeList(), notifier=FakeNotifier(), publisher=FakePublisher())
+    return Visits(store, live, bank=make_bank(tmp_path), species_list=FakeList(), notifier=FakeNotifier(), publisher=FakePublisher())
 
 
 def add(store, seconds, *, bird=True, species=None, p=None, emb=None):
-    when = T0 + timedelta(seconds=seconds)
-    abs_path, rel = store.photo_path_for(when)
-    cv2.imwrite(str(abs_path), np.zeros((60, 80, 3), np.uint8))
-    cid = store.add_capture(when, rel, 100)
+    cid = add_photo(store, T0 + timedelta(seconds=seconds))
     store.store_verdict(cid, is_bird=bird, confidence=0.9 if bird else 0.1, species=species, species_confidence=p, embedding=emb)
     return cid
 
@@ -66,7 +49,7 @@ def add(store, seconds, *, bird=True, species=None, p=None, emb=None):
 # --- pure functions -------------------------------------------------------
 
 def test_vote_pools_embeddings(tmp_path):
-    b = bank(tmp_path); cand = np.arange(3)
+    b = make_bank(tmp_path); cand = np.arange(3)
     out = vote([e(0), e(0, 0.1), e(1)], b, cand, threshold=0.5)
     assert out is not None and out.species == "Black Redstart" and out.p > 0.5
     assert vote([], b, cand, threshold=0.5) is None
