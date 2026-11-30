@@ -23,6 +23,7 @@ from birdy.classifier import CropLoader, Prediction
 from birdy.config import ConfigError
 from birdy.daylight import DaylightGate
 from birdy.dslr import MODEL_META, DslrError, short_model, species_crop
+from birdy.images import draw_box, encode, roi_overlay, shrink
 from birdy.live import LiveConfig
 from birdy.motion import crop_box
 from birdy.notify import TelegramError, fetch_chat_ids
@@ -110,8 +111,7 @@ def create_app(
             frame = cv2.imread(str(store.photos_dir / c.dslr_path))
             if frame is None:
                 return None
-            ok, jpg = cv2.imencode(".jpg", species_crop(frame, c.dslr_box), [cv2.IMWRITE_JPEG_QUALITY, 85])
-            return jpg.tobytes() if ok else None
+            return encode(species_crop(frame, c.dslr_box))
         crop = crop_box(c.motion_box, live.get().motion.roi, lores_size)
         try:
             rgb = CropLoader(lores_size).load(store.photos_dir / c.path, crop.bbox, crop.pad)
@@ -119,12 +119,9 @@ def create_app(
             return None
         bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
         if c.det_box is not None:
-            h, w = bgr.shape[:2]
-            x, y, bw, bh = c.det_box
             # The ROI is live-tunable: for a ROI-fallback crop the box is only exact while the ROI is unchanged since classification (debugging view).
-            cv2.rectangle(bgr, (int(x * w), int(y * h)), (int((x + bw) * w), int((y + bh) * h)), (0, 176, 255), 2)
-        ok, jpg = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, 85])
-        return jpg.tobytes() if ok else None
+            draw_box(bgr, c.det_box)
+        return encode(bgr)
 
     # The extra camera's last test frame (also what `birdy dslr shot` writes) and a web-sized copy of it.
     dslr_test = store.data_dir / "dslr-test.jpg"
@@ -138,15 +135,30 @@ def create_app(
             img = cv2.imread(str(dslr_test))
             if img is None:
                 return None
-            h, w = img.shape[:2]
-            scale = DSLR_PREVIEW_SIDE / max(h, w)
-            if scale < 1:
-                img = cv2.resize(img, (round(w * scale), round(h * scale)), interpolation=cv2.INTER_AREA)
+            img = shrink(img, DSLR_PREVIEW_SIDE)
             tmp = dslr_preview.with_name("dslr-test-web.tmp.jpg")
             if not cv2.imwrite(str(tmp), img, [cv2.IMWRITE_JPEG_QUALITY, 85]):
                 return None
             os.replace(tmp, dslr_preview)
         return dslr_preview
+
+    def _species_list():
+        """The local species list, when the classifier has one."""
+        return getattr(classifier, "species_list", None)
+
+    def _next(form, settings: bool = False) -> str:
+        """Where a form sends the browser back to: the review grid itself (`/` or `/?…`), or
+        `/settings` where allowed. Rules out //host, /\\host and absolute URLs."""
+        nxt = str(form.get("next", "/"))
+        return nxt if nxt == "/" or nxt.startswith("/?") or (settings and nxt == "/settings") else "/"
+
+    def _note(request: Request, ok: bool, message: str, status_code: int = 200, **context):
+        """The settings page with the outcome of one of its buttons at the top."""
+        ctx = settings_context(test=(ok, message), **context)
+        return templates.TemplateResponse(request, "settings.html", ctx, status_code=status_code)
+
+    def _species_error(request: Request, message: str, status_code: int):
+        return templates.TemplateResponse(request, "species.html", species_context(error=message), status_code=status_code)
 
     def status_payload() -> dict:
         snap = state.snapshot()
@@ -186,7 +198,7 @@ def create_app(
 
     def _species_names(summary) -> list[str]:
         """The Fix panel's datalist: the local list (most observations first), then species seen."""
-        sl = getattr(visits, "species_list", None) or getattr(classifier, "species_list", None)
+        sl = getattr(visits, "species_list", None) or _species_list()
         cur = sl.current() if sl is not None else None
         local = sorted(cur.species, key=lambda s: -(s.get("count") or 0)) if cur is not None else []
         names = [s.get("common") or s.get("latin") for s in local] + [r.species for r in summary]
@@ -238,23 +250,20 @@ def create_app(
         frame = state.lores_frame()
         if frame is None:
             raise HTTPException(status_code=404, detail="no frame yet")
-        img = cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
-        pts = np.array(live.get().motion.roi, dtype=np.int32).reshape((-1, 1, 2))
-        cv2.polylines(img, [pts], isClosed=True, color=(0, 255, 0), thickness=1)
-        ok, png = cv2.imencode(".png", img)
-        if not ok:
+        png = encode(roi_overlay(frame, live.get().motion.roi), ".png")
+        if png is None:
             raise HTTPException(status_code=500, detail="encode failed")
-        return Response(content=png.tobytes(), media_type="image/png")
+        return Response(content=png, media_type="image/png")
 
     @app.get("/frame.jpg")
     def frame_jpg():
         frame = state.lores_frame()
         if frame is None:
             raise HTTPException(status_code=404, detail="no frame yet")
-        ok, jpg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
-        if not ok:
+        jpg = encode(frame, quality=80)
+        if jpg is None:
             raise HTTPException(status_code=500, detail="encode failed")
-        return Response(content=jpg.tobytes(), media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+        return Response(content=jpg, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
     @app.get("/captures/{capture_id}/crop.jpg")
     async def capture_crop(capture_id: int):
@@ -298,20 +307,16 @@ def create_app(
         form = await request.form()
         upload = form.get("image")
         if upload is None or not hasattr(upload, "read"):
-            ctx = species_context(error="choose a photo first")
-            return templates.TemplateResponse(request, "species.html", ctx, status_code=422)
+            return _species_error(request, "choose a photo first", 422)
         data = await upload.read(MAX_UPLOAD_BYTES + 1)
         if not data:
-            ctx = species_context(error="choose a photo first")
-            return templates.TemplateResponse(request, "species.html", ctx, status_code=422)
+            return _species_error(request, "choose a photo first", 422)
         if len(data) > MAX_UPLOAD_BYTES:
-            ctx = species_context(error="photo larger than 10 MB")
-            return templates.TemplateResponse(request, "species.html", ctx, status_code=413)
+            return _species_error(request, "photo larger than 10 MB", 413)
         # decode + inference can take a while on the Pi; keep the event loop free for /status etc.
         outcome = await run_in_threadpool(_decode_and_classify, data)
         if outcome is None:
-            ctx = species_context(error="could not decode that file as an image")
-            return templates.TemplateResponse(request, "species.html", ctx, status_code=422)
+            return _species_error(request, "could not decode that file as an image", 422)
         pred, top = outcome
         result = {
             "is_bird": pred.is_bird,
@@ -324,7 +329,7 @@ def create_app(
         return templates.TemplateResponse(request, "species.html", species_context(result=result))
 
     def _species_list_state() -> str:
-        sl = getattr(classifier, "species_list", None)
+        sl = _species_list()
         cur = sl.current() if sl is not None else None
         if cur is None:
             if live.get().site.lat is None:
@@ -415,7 +420,7 @@ def create_app(
             "publish_on": cfg.publish.enabled,
             # the line the gallery's keeper adds for this feeder; None until a key exists
             "publish_key_line": authorized_keys_line(cfg.publish),
-            "has_species_list": getattr(classifier, "species_list", None) is not None,
+            "has_species_list": _species_list() is not None,
             "dslr_available": dslr is not None,
             # mtime of the last test frame: its presence, its caption and the image's cache buster
             "dslr_frame": int(dslr_test.stat().st_mtime) if dslr_test.exists() else None,
@@ -439,7 +444,7 @@ def create_app(
         form = {k: str(v) for k, v in (await request.form()).items()}
         try:
             patch = parse_settings_form(form)
-            sl = getattr(classifier, "species_list", None)
+            sl = _species_list()
             if sl is not None:
                 for key, names in (
                     ("species.include", patch.species_include),
@@ -464,7 +469,7 @@ def create_app(
         old = live.get()
         was_on = old.dslr.enabled
         live.replace(new)
-        sl = getattr(classifier, "species_list", None)
+        sl = _species_list()
         place = lambda c: (c.site.lat, c.site.lon, c.species.region_radius_km)  # noqa: E731
         if sl is not None and place(new) != place(old):
             # The feeder moved or the radius changed: fetch its species list in the background.
@@ -493,16 +498,14 @@ def create_app(
         """Fire the extra camera once and keep the frame as the test frame the region is drawn on.
         Works with the switch off (for aiming before enabling); the daily cap still applies."""
         if dslr is None:
-            ctx = settings_context(test=(False, "no extra camera in this process"))
-            return templates.TemplateResponse(request, "settings.html", ctx, status_code=503)
+            return _note(request, False, "no extra camera in this process", 503)
         try:
             await run_in_threadpool(dslr.capture, dslr_test)
             probe = getattr(dslr, "probe", None)
             if probe is not None:
                 await run_in_threadpool(probe)   # the mode dial may have moved since it connected
         except DslrError as e:
-            ctx = settings_context(test=(False, f"extra camera: {e}"))
-            return templates.TemplateResponse(request, "settings.html", ctx, status_code=502)
+            return _note(request, False, f"extra camera: {e}", 502)
         # Redirect: a page refresh must not fire the shutter again.
         return RedirectResponse("/settings#extra-camera", status_code=303)
 
@@ -510,16 +513,13 @@ def create_app(
     async def settings_test_alert(request: Request):
         tg = live.get().telegram
         if notifier is None or not tg.bot_token or not tg.chat_id:
-            ctx = settings_context(test=(False, "no test message sent: save a bot token and a chat under Messages first"))
-            return templates.TemplateResponse(request, "settings.html", ctx, status_code=503)
+            return _note(request, False, "no test message sent: save a bot token and a chat under Messages first", 503)
         try:
             await run_in_threadpool(notifier.send_test)
         except TelegramError as e:
-            ctx = settings_context(test=(False, f"Telegram error: {e.description}"))
             # TelegramError also wraps transport failures (DNS, timeouts, connection resets)
-            return templates.TemplateResponse(request, "settings.html", ctx, status_code=502)
-        ctx = settings_context(test=(True, "test alert sent — check Telegram"))
-        return templates.TemplateResponse(request, "settings.html", ctx)
+            return _note(request, False, f"Telegram error: {e.description}", 502)
+        return _note(request, True, "test alert sent — check Telegram")
 
     @app.post("/settings/publish-key", response_class=HTMLResponse)
     async def settings_publish_key(request: Request):
@@ -527,8 +527,7 @@ def create_app(
         try:
             await run_in_threadpool(create_publish_key, live.get().publish)
         except (OSError, RuntimeError, subprocess.SubprocessError) as e:
-            ctx = settings_context(test=(False, f"could not create the key: {e}"))
-            return templates.TemplateResponse(request, "settings.html", ctx, status_code=502)
+            return _note(request, False, f"could not create the key: {e}", 502)
         return RedirectResponse("/settings#gallery", status_code=303)
 
     @app.post("/settings/publish-check", response_class=HTMLResponse)
@@ -536,45 +535,37 @@ def create_app(
         """Check connection: list this feeder's folder on the gallery server with the saved settings."""
         cfg = live.get().publish
         if not cfg.host:
-            ctx = settings_context(test=(False, "save the gallery server's address first"))
-            return templates.TemplateResponse(request, "settings.html", ctx, status_code=422)
+            return _note(request, False, "save the gallery server's address first", 422)
         ok, line = await run_in_threadpool(check_connection, cfg)
         if ok:
-            return templates.TemplateResponse(request, "settings.html", settings_context(test=(True, f"gallery: {line}")))
-        ctx = settings_context(test=(False, f"gallery: {line}. Has the gallery's keeper added this feeder's key?"))
-        return templates.TemplateResponse(request, "settings.html", ctx, status_code=502)
+            return _note(request, True, f"gallery: {line}")
+        return _note(request, False, f"gallery: {line}. Has the gallery's keeper added this feeder's key?", 502)
 
     @app.post("/settings/species-refresh", response_class=HTMLResponse)
     async def settings_species_refresh(request: Request):
         """Refresh the list now: fetch the local species list from iNaturalist with the saved place and radius."""
-        sl = getattr(classifier, "species_list", None)
+        sl = _species_list()
         cfg = live.get()
         if sl is None or cfg.site.lat is None:
-            ctx = settings_context(test=(False, "no list fetched: save the feeder's location first"))
-            return templates.TemplateResponse(request, "settings.html", ctx, status_code=422)
+            return _note(request, False, "no list fetched: save the feeder's location first", 422)
         saved = await run_in_threadpool(sl.refresh_if_needed, cfg.site.lat, cfg.site.lon, cfg.species.region_radius_km, True)
         if not saved:
-            ctx = settings_context(test=(False, "the species list could not be fetched; the current one is kept"))
-            return templates.TemplateResponse(request, "settings.html", ctx, status_code=502)
-        return templates.TemplateResponse(request, "settings.html", settings_context(test=(True, f"species list: {_species_list_state()}")))
+            return _note(request, False, "the species list could not be fetched; the current one is kept", 502)
+        return _note(request, True, f"species list: {_species_list_state()}")
 
     @app.post("/settings/telegram-chats", response_class=HTMLResponse)
     async def settings_telegram_chats(request: Request):
         """Find my chat: the chats that have messaged the bot (saved token), offered under the Chat field."""
         token = live.get().telegram.bot_token
         if not token:
-            ctx = settings_context(test=(False, "save a bot token first, then send your bot a message in Telegram"))
-            return templates.TemplateResponse(request, "settings.html", ctx, status_code=422)
+            return _note(request, False, "save a bot token first, then send your bot a message in Telegram", 422)
         try:
             chats = await run_in_threadpool(fetch_chat_ids, token)
         except (TelegramError, OSError) as e:
-            ctx = settings_context(test=(False, f"Telegram error: {getattr(e, 'description', e)}"))
-            return templates.TemplateResponse(request, "settings.html", ctx, status_code=502)
+            return _note(request, False, f"Telegram error: {getattr(e, 'description', e)}", 502)
         if not chats:
-            ctx = settings_context(test=(False, "no chat yet: open your bot in Telegram, send it any message, then press Find my chat again"))
-            return templates.TemplateResponse(request, "settings.html", ctx)
-        ctx = settings_context(test=(True, f"found {len(chats)} chat{'s' if len(chats) > 1 else ''}: pick one under Chat, then Save"), chats=chats)
-        return templates.TemplateResponse(request, "settings.html", ctx)
+            return _note(request, False, "no chat yet: open your bot in Telegram, send it any message, then press Find my chat again")
+        return _note(request, True, f"found {len(chats)} chat{'s' if len(chats) > 1 else ''}: pick one under Chat, then Save", chats=chats)
 
     @app.post("/camera")
     async def camera_switch(request: Request):
@@ -584,9 +575,7 @@ def create_app(
         mode = str(form.get("mode", ""))
         if mode not in ("on", "off", "auto"):
             raise HTTPException(status_code=400, detail="mode must be on, off or auto")
-        nxt = str(form.get("next", "/"))
-        if not (nxt in ("/", "/settings") or nxt.startswith("/?")):
-            nxt = "/"
+        nxt = _next(form, settings=True)
         if mode == "auto":
             state.set_override(None)
         else:
@@ -600,9 +589,7 @@ def create_app(
         """Take a photo now: the capture loop shoots on its next frame (~0.1 s) and the
         pipeline classifies it like a motion capture. 409 while the camera is off."""
         form = await request.form()
-        nxt = str(form.get("next", "/"))
-        if not (nxt in ("/", "/settings") or nxt.startswith("/?")):
-            nxt = "/"
+        nxt = _next(form, settings=True)
         if state.state != "capturing":
             raise HTTPException(status_code=409, detail="the camera is off; turn it on first")
         state.request_capture()
@@ -613,23 +600,15 @@ def create_app(
         if not publishing():
             raise HTTPException(status_code=503, detail="publishing is off: switch it on under Gallery on the settings page")
         form = await request.form()
-        state = str(form.get("state", ""))
-        if state not in ("forced", "hidden", "auto"):
+        wanted = str(form.get("state", ""))
+        if wanted not in ("forced", "hidden", "auto"):
             raise HTTPException(status_code=400, detail="state must be forced, hidden or auto")
-        nxt = str(form.get("next", "/"))
-        # only the review grid itself: rules out //host, /\host and absolute URLs
-        if not (nxt == "/" or nxt.startswith("/?")):
-            nxt = "/"
+        nxt = _next(form)
         try:
-            await run_in_threadpool(publisher.set_manual, capture_id, None if state == "auto" else state)
+            await run_in_threadpool(publisher.set_manual, capture_id, None if wanted == "auto" else wanted)
         except KeyError:
             raise HTTPException(status_code=404, detail="unknown capture") from None
         return RedirectResponse(nxt, status_code=303)
-
-    def _grid_next(form) -> str:
-        nxt = str(form.get("next", "/"))
-        # only the review grid itself: rules out //host, /\host and absolute URLs
-        return nxt if nxt == "/" or nxt.startswith("/?") else "/"
 
     def _forget(captures) -> None:
         if publisher is None:
@@ -660,7 +639,7 @@ def create_app(
         await run_in_threadpool(_removed, [deleted])
         await run_in_threadpool(_forget, [deleted])
         log.info("deleted capture %d (%s) from the web page", deleted.id, deleted.path)
-        return RedirectResponse(_grid_next(form), status_code=303)
+        return RedirectResponse(_next(form), status_code=303)
 
     @app.post("/captures/{capture_id}/label")
     async def capture_label(capture_id: int, request: Request):
@@ -703,7 +682,7 @@ def create_app(
             log.info("capture %d back to the model's verdict from the web page", capture_id)
         else:
             raise HTTPException(status_code=503, detail="species corrections need visits (not wired in this process)")
-        return RedirectResponse(_grid_next(form), status_code=303)
+        return RedirectResponse(_next(form), status_code=303)
 
     @app.post("/captures/delete-non-birds")
     async def captures_delete_non_birds(request: Request):
@@ -714,6 +693,6 @@ def create_app(
         await run_in_threadpool(_removed, deleted)
         await run_in_threadpool(_forget, deleted)
         log.info("deleted %d non-bird captures from the web page", len(deleted))
-        return RedirectResponse(_grid_next(form), status_code=303)
+        return RedirectResponse(_next(form), status_code=303)
 
     return app

@@ -192,14 +192,7 @@ class Visits:
             # final first, publish state second: a re-rank in between sees the new label, so it
             # can't hand `auto` back to a photo that is about to lose it
             self._store.write_final(c.id, is_bird, conf, species, sp_conf)
-            sync = False
-            if c.species != species:
-                changes.append(Change(c.id, c.species, species, c.captured_at))
-                if c.published == "auto" and is_bird:      # a non-bird is cleared just below
-                    self._store.set_published(c.id, None)
-                    sync = True
-            sync |= self._unpublish_non_bird(c, is_bird, changes)
-            self._publish(changes, sync=sync)
+            self._publish(changes, sync=self._relabelled(c, is_bird, species, changes))
             return changes
 
     def resolve(self, visit_id: int) -> list[Change]:
@@ -249,12 +242,7 @@ class Visits:
                     if p.species == species and species is not None and p.species_confidence != sp_conf:
                         rerank.add((species, p.captured_at))
                     self._store.write_final(p.id, is_bird, conf, species, sp_conf)
-                if p.species != species:
-                    changes.append(Change(p.id, p.species, species, p.captured_at))
-                    if p.published == "auto" and is_bird:      # a non-bird is cleared just below
-                        self._store.set_published(p.id, None)
-                        sync = True
-                sync |= self._unpublish_non_bird(p, is_bird, changes)
+                sync |= self._relabelled(p, is_bird, species, changes)
             self._store.set_visit_result(visit_id, *self._visit_result(photos, vote_species, vote_p))
             self._publish(changes, rerank, sync=sync)
             return changes
@@ -285,6 +273,17 @@ class Visits:
         if probs is not None and species in where:
             return float(probs[where[species]].max())
         return p.model_species_confidence if p.model_species == species else None
+
+    def _relabelled(self, p: Capture, is_bird: bool, species: str | None, changes: list[Change]) -> bool:
+        """After `p`'s final columns are written: record a species change, take `auto` from a
+        renamed bird and every publish state from a non-bird. True when the gallery must sync."""
+        sync = False
+        if p.species != species:
+            changes.append(Change(p.id, p.species, species, p.captured_at))
+            if p.published == "auto" and is_bird:      # a non-bird is cleared just below
+                self._store.set_published(p.id, None)
+                sync = True
+        return self._unpublish_non_bird(p, is_bird, changes) or sync
 
     def _unpublish_non_bird(self, p: Capture, is_bird: bool, changes: list[Change]) -> bool:
         """A photo that is no bird leaves the gallery whatever its publish state (`forced` and

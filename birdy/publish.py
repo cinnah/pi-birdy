@@ -26,6 +26,8 @@ from pathlib import Path
 import cv2
 
 from birdy.config import Config, PublishConfig
+from birdy.files import write_text_atomic
+from birdy.images import shrink
 from birdy.live import LiveConfig
 from birdy.store import Capture, Store
 
@@ -393,10 +395,7 @@ class Publisher:
             img = cv2.imread(str(self._store.photos_dir / rel))
             if img is None:
                 raise _UnreadableOriginal(rel)
-            h, w = img.shape[:2]
-            scale = WEB_MAX_SIDE / max(h, w)
-            if scale < 1:
-                img = cv2.resize(img, (round(w * scale), round(h * scale)), interpolation=cv2.INTER_AREA)
+            img = shrink(img, WEB_MAX_SIDE)
             self._write_mirror_file(photo, lambda tmp: cv2.imwrite(str(tmp), img, [cv2.IMWRITE_JPEG_QUALITY, WEB_JPEG_QUALITY]))
         if not _nonempty(thumb) and src_thumb is not None and src_thumb.exists():
             self._write_mirror_file(thumb, lambda tmp: shutil.copyfile(src_thumb, tmp))
@@ -456,14 +455,8 @@ class Publisher:
         }
 
     def _write_manifest(self, photos: list[Capture], now: datetime | None) -> None:
-        self.mirror_dir.mkdir(parents=True, exist_ok=True)
-        target = self.mirror_dir / "manifest.json"
-        tmp = target.with_name(f"manifest.json.tmp.{os.getpid()}")  # unique per process
-        try:
-            tmp.write_text(json.dumps(self.build_manifest(photos, now), ensure_ascii=False, indent=1))
-            os.replace(tmp, target)
-        finally:
-            tmp.unlink(missing_ok=True)  # no-op after a successful replace
+        write_text_atomic(self.mirror_dir / "manifest.json",
+                          json.dumps(self.build_manifest(photos, now), ensure_ascii=False, indent=1))
 
     # --- thread -----------------------------------------------------------------
 

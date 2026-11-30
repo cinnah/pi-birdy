@@ -18,6 +18,7 @@ from typing import Callable
 import numpy as np
 
 from birdy.live import LiveConfig
+from birdy.motion import NormBox
 from birdy.store import Store
 
 log = logging.getLogger(__name__)
@@ -28,7 +29,6 @@ INFO_KEYS = ("capturetarget", "imageformat", "autopoweroff", "focusmode", "autoe
 
 MODEL_META = "dslr_model"    # meta key: the model gphoto2 last reported, so pages can name the camera while it is off
 
-NormBox = tuple[float, float, float, float]
 
 # Auto shutter: speeds birdy may set (seconds, gphoto2's name), fastest first. Faster than 1/500 buys
 # nothing for a perched bird; slower than 1/60 blurs it.
@@ -283,13 +283,17 @@ def dslr_rel(pi_rel: Path) -> Path:
     return pi_rel.with_name(f"{pi_rel.stem}_eos{pi_rel.suffix}")
 
 
+def _region_px(shape: tuple[int, ...], region: NormBox) -> tuple[int, int, int, int]:
+    """`region` (fractions of the frame) as pixel x0, y0, x1, y1, clipped to the frame."""
+    h, w = shape[:2]
+    x, y, rw, rh = region
+    return int(x * w), int(y * h), min(w, round((x + rw) * w)), min(h, round((y + rh) * h))
+
+
 def region_crop(frame: np.ndarray, region: NormBox) -> np.ndarray:
     """The part of the frame the detector searches; `region` is (x, y, w, h) in fractions."""
-    h, w = frame.shape[:2]
-    x, y, rw, rh = region
-    x0, y0 = int(x * w), int(y * h)
-    x1, y1 = min(w, max(x0 + 1, round((x + rw) * w))), min(h, max(y0 + 1, round((y + rh) * h)))
-    return frame[y0:y1, x0:x1]
+    x0, y0, x1, y1 = _region_px(frame.shape, region)
+    return frame[y0:max(y0 + 1, y1), x0:max(x0 + 1, x1)]      # never empty
 
 
 TILE_PX = 960          # the detector sees 320 px: a bird must be ~1/10 of what it is shown
@@ -301,9 +305,8 @@ def search_tiles(frame_shape: tuple[int, ...], region: NormBox, tile_px: int = T
     """Overlapping squares of about `tile_px` covering `region`, as (x, y, w, h) fractions of
     the frame, row by row. Empty when the region already fits one tile (search it whole)."""
     fh, fw = frame_shape[:2]
-    x, y, rw, rh = region
-    x0, y0 = int(x * fw), int(y * fh)
-    w, h = min(fw, round((x + rw) * fw)) - x0, min(fh, round((y + rh) * fh)) - y0
+    x0, y0, x1, y1 = _region_px(frame_shape, region)
+    w, h = x1 - x0, y1 - y0
     if w <= tile_px and h <= tile_px:
         return []
 

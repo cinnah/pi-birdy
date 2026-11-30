@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import threading
 import time
 import urllib.parse
@@ -15,6 +14,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from birdy.files import write_text_atomic
 from birdy.species import Bank
 
 log = logging.getLogger(__name__)
@@ -38,11 +38,8 @@ class LocalList:
     configured_radius_km: int | None = None   # species.region_radius_km at fetch time; None (older file) = radius_km
 
     def save(self, path: Path) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f"{path.name}.tmp{os.getpid()}")
         payload = {**asdict(self), "fetched_at": self.fetched_at.isoformat()}
-        tmp.write_text(json.dumps(payload, indent=1))
-        os.replace(tmp, path)
+        write_text_atomic(path, json.dumps(payload, indent=1))
 
     @classmethod
     def load(cls, path: Path) -> LocalList | None:

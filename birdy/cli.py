@@ -18,6 +18,7 @@ from birdy.classifier import CropLoader, ImageNetBirdClassifier, TwoStageClassif
 from birdy.config import Config, ConfigError, load_config
 from birdy.detector import BirdDetector
 from birdy.dslr import Dslr, DslrError, region_crop, species_crop
+from birdy.images import draw_box, roi_overlay
 from birdy.live import LiveConfig
 from birdy.motion import crop_box
 from birdy.notify import HttpTelegramTransport, TelegramError, TelegramNotifier, fetch_chat_ids
@@ -221,10 +222,8 @@ def cmd_run(config: Config, config_path: Path) -> int:
         server.should_exit = True
         watcher.stop()
         pipeline.stop()
-        if publisher is not None:
-            publisher.stop()
-        if notifier is not None:
-            notifier.stop()
+        publisher.stop()
+        notifier.stop()
         retention.stop()
         if species_list is not None:
             species_list.stop()
@@ -232,7 +231,6 @@ def cmd_run(config: Config, config_path: Path) -> int:
 
 
 def cmd_roi(config: Config, out: str) -> int:
-    import numpy as np
 
     from birdy.capture import grab_lores_frame
 
@@ -245,9 +243,7 @@ def cmd_roi(config: Config, out: str) -> int:
             file=sys.stderr,
         )
         return 1
-    img = cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
-    pts = np.array(config.motion.roi, dtype=np.int32).reshape((-1, 1, 2))
-    cv2.polylines(img, [pts], isClosed=True, color=(0, 255, 0), thickness=1)
+    img = roi_overlay(frame, config.motion.roi)
     cv2.imwrite(out, img)
     print(f"saved {out} ({img.shape[1]}x{img.shape[0]}); current roi={list(map(list, config.motion.roi))}")
     return 0
@@ -267,7 +263,10 @@ def cmd_classify(config: Config, image: str | None, capture_id: int | None = Non
     dslr_img = None
     if capture_id is not None:
         store = Store(config.storage.data_dir)
-        c = store.get(capture_id)
+        try:
+            c = store.get(capture_id)
+        finally:
+            store.close()               # only the row and the photo folders are needed from here on
         if c is None:
             print(f"no capture {capture_id}", file=sys.stderr)
             return 1
@@ -356,9 +355,8 @@ def cmd_dslr(config: Config, action: str, out: str | None = None) -> int:
             print(f"{getattr(dslr, 'name', 'extra camera')}: {dest} could not be decoded", file=sys.stderr)
             return 1
         h, w = frame.shape[:2]
-        x, y, rw, rh = config.dslr.region
         marked = frame.copy()
-        cv2.rectangle(marked, (int(x * w), int(y * h)), (int((x + rw) * w), int((y + rh) * h)), (0, 176, 255), max(2, w // 400))
+        draw_box(marked, config.dslr.region, max(2, w // 400))
         region_file = dest.with_name(f"{dest.stem}-region{dest.suffix}")
         cv2.imwrite(str(region_file), marked)
         print(f"saved {dest} ({w}x{h}) in {took:.2f} s; region drawn in {region_file}")

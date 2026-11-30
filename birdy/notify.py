@@ -21,6 +21,7 @@ import cv2
 import numpy as np
 
 from birdy.config import Config
+from birdy.images import encode, shrink
 from birdy.live import LiveConfig
 
 log = logging.getLogger(__name__)
@@ -111,11 +112,7 @@ def _telegram_jpeg(path: Path) -> bytes:
     h, w = img.shape[:2]
     if len(data) <= TG_MAX_BYTES and w + h <= TG_MAX_SIDE_SUM:
         return data
-    scale = TG_SEND_SIDE / max(h, w)
-    if scale < 1:
-        img = cv2.resize(img, (round(w * scale), round(h * scale)), interpolation=cv2.INTER_AREA)
-    ok, jpg = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 85])
-    return jpg.tobytes() if ok else data
+    return encode(shrink(img, TG_SEND_SIDE)) or data
 
 
 def _multipart(fields: dict[str, str], file_field: str, path: Path) -> tuple[bytes, str]:

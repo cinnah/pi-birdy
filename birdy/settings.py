@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import dataclasses
 import os
 import shutil
 from collections.abc import Mapping
@@ -96,74 +97,25 @@ class SettingsPatch:
     dslr_auto_shutter: bool
 
 
+def _plain(value):
+    """A config value as TOML takes it: paths as strings, tuples as lists."""
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, tuple):
+        return [_plain(v) for v in value]
+    return value
+
+
 def config_to_dict(config: Config) -> dict:
-    """Every key of the config as plain TOML-serialisable values (paths absolute, no None)."""
-    site: dict = {"name": config.site.name}
-    if config.site.lat is not None and config.site.lon is not None:
-        site["lat"] = config.site.lat
-        site["lon"] = config.site.lon
+    """Every key of the config as plain TOML-serialisable values (paths absolute, no None).
+    Read off the dataclasses, so a new key needs no line here."""
     return {
-        "site": site,
-        "camera": {
-            "main_size": list(config.camera.main_size),
-            "lores_size": list(config.camera.lores_size),
-            "jpeg_quality": config.camera.jpeg_quality,
-        },
-        "motion": {
-            "roi": [list(p) for p in config.motion.roi],
-            "pixel_threshold": config.motion.pixel_threshold,
-            "min_area": config.motion.min_area,
-            "background_alpha": config.motion.background_alpha,
-            "cooldown_seconds": config.motion.cooldown_seconds,
-        },
-        "daylight": {"margin_minutes": config.daylight.margin_minutes},
-        "classifier": {
-            "model": str(config.classifier.model),
-            "labels": str(config.classifier.labels),
-            "bird_classes": str(config.classifier.bird_classes),
-            "threshold": config.classifier.threshold,
-        },
-        "species": {
-            "model": str(config.species.model),
-            "bank": str(config.species.bank),
-            "threshold": config.species.threshold,
-            "region_radius_km": config.species.region_radius_km,
-            "include": list(config.species.include),
-            "exclude": list(config.species.exclude),
-        },
-        "detector": {
-            "model": str(config.detector.model),
-            "labels": str(config.detector.labels),
-            "threshold": config.detector.threshold,
-        },
-        "visits": {"gap_seconds": config.visits.gap_seconds},
-        "retention": {"non_bird_days": config.retention.non_bird_days},
-        "storage": {"data_dir": str(config.storage.data_dir)},
-        "web": {"host": config.web.host, "port": config.web.port},
-        "telegram": {
-            "enabled": config.telegram.enabled,
-            "bot_token": config.telegram.bot_token,
-            "chat_id": config.telegram.chat_id,
-            "base_url": config.telegram.base_url,
-            "no_alert": list(config.telegram.no_alert),
-            "cooldown_minutes": config.telegram.cooldown_minutes,
-        },
-        "publish": {
-            "enabled": config.publish.enabled,
-            "host": config.publish.host,
-            "user": config.publish.user,
-            "remote_dir": config.publish.remote_dir,
-            "site_id": config.publish.site_id,
-            "ssh_key": str(config.publish.ssh_key),
-            "min_confidence": config.publish.min_confidence,
-            "per_species_per_day": config.publish.per_species_per_day,
-        },
-        "dslr": {
-            "enabled": config.dslr.enabled,
-            "auto_shutter": config.dslr.auto_shutter,
-            "region": list(config.dslr.region),
-            "daily_cap": config.dslr.daily_cap,
-        },
+        section.name: {
+            f.name: _plain(value)
+            for f in dataclasses.fields(getattr(config, section.name))
+            if (value := getattr(getattr(config, section.name), f.name)) is not None
+        }
+        for section in dataclasses.fields(config)
     }
 
 
