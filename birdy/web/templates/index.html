@@ -131,10 +131,16 @@
 </style>
 {% endblock %}
 
+{# a grid link: this filter (and page, visit), keeping the species filter #}
+{% macro grid_url(f, p=none, visit=none) -%}
+/?filter={{ f }}{% if p is not none %}&page={{ p }}{% endif %}{% if species %}&species={{ species | urlencode }}{% endif %}{% if visit is not none %}&visit={{ visit }}{% endif %}
+{%- endmacro %}
+
 {% block body %}
 {% set up = status.uptime_seconds %}
 {% set up_text = ((up // 86400) ~ 'd ' if up >= 86400 else '') ~ ((up % 86400) // 3600) ~ 'h ' ~ ((up % 3600) // 60) ~ 'm' %}
-{% set camera_next = request.url.path + ('?' + request.url.query if request.url.query else '') %}
+{# this page with its query: where the camera switch and every tile form send you back to #}
+{% set here = request.url.path + ('?' + request.url.query if request.url.query else '') %}
 <main class="wrap">
   <div class="stats" aria-label="Camera status">
     <span>last capture<b>{{ status.last_capture_at | local_time }}</b></span>
@@ -142,13 +148,13 @@
     <span>pending<b>{{ status.pending_count }}</b></span>
     <span>disk free<b>{{ (status.disk_free_bytes / 1e9) | round(1) }} GB</b></span>
     <span>up<b>{{ up_text }}</b></span>
-    <div class="cam">{% include "_camera.html" %}</div>
+    <div class="cam">{% with camera_next = here %}{% include "_camera.html" %}{% endwith %}</div>
   </div>
 
   <nav class="filters" aria-label="Filter photos">
     <div class="seg">
       {% for f, label in [("all", "all"), ("birds", "birds"), ("non-birds", "not birds")] + ([("published", "published")] if publishing else []) %}
-        <a href="/?filter={{ f }}{% if species %}&species={{ species | urlencode }}{% endif %}" class="{{ 'active' if f == filter else '' }}">{{ label }}</a>
+        <a href="{{ grid_url(f) }}" class="{{ 'active' if f == filter else '' }}">{{ label }}</a>
       {% endfor %}
     </div>
     {% set stale_species = species and species not in species_rows | map(attribute='species') | list %}
@@ -169,7 +175,7 @@
   {% set junk = captures | selectattr('is_bird', 'false') | list %}
   {% if junk %}
   <form class="bulk" method="post" action="/captures/delete-non-birds" data-confirm="Delete {{ junk | length }}? Tap again">
-    <input type="hidden" name="next" value="{{ request.url.path }}{% if request.url.query %}?{{ request.url.query }}{% endif %}">
+    <input type="hidden" name="next" value="{{ here }}">
     {% for c in junk %}<input type="hidden" name="ids" value="{{ c.id }}">{% endfor %}
     <p><b>{{ junk | length }}</b> non-bird photos on this page. They're deleted automatically after {{ non_bird_days }} days; this deletes them now. Birds are never included.</p>
     <button class="btn sm" type="submit">Delete these {{ junk | length }}</button>
@@ -205,11 +211,10 @@
     {% set visit_link %}{% if vn > 1 %}<a class="visit" href="/?visit={{ c.visit_id }}">visit · {{ vn }}</a>{% endif %}{% endset %}
     <div class="stamp extra"><span class="sp model">{{ model_text }}</span><span>{{ visit_link }}</span></div>
     {% endif %}
-    {% set here = request.url.path + ('?' + request.url.query if request.url.query else '') %}
     <div class="acts">
     {% if publishing %}
     <form method="post" action="/captures/{{ c.id }}/publish" class="pub">
-      <input type="hidden" name="next" value="{{ request.url.path }}{% if request.url.query %}?{{ request.url.query }}{% endif %}">
+      <input type="hidden" name="next" value="{{ here }}">
       {% if c.published == 'auto' %}<span class="badge">published</span>
       {% elif c.published == 'forced' %}<span class="badge forced">forced</span>
       {% elif c.published == 'hidden' %}<span class="badge off">hidden</span>{% endif %}
@@ -274,9 +279,9 @@
   </dialog>
 
   <div class="pager">
-    {% if page > 1 %}<a class="btn" href="/?filter={{ filter }}&page={{ page - 1 }}{% if species %}&species={{ species | urlencode }}{% endif %}{% if visit is not none %}&visit={{ visit }}{% endif %}">newer</a>{% endif %}
+    {% if page > 1 %}<a class="btn" href="{{ grid_url(filter, page - 1, visit) }}">newer</a>{% endif %}
     <span class="at">page {{ page }} / {{ pages }}</span>
-    {% if page < pages %}<a class="btn" href="/?filter={{ filter }}&page={{ page + 1 }}{% if species %}&species={{ species | urlencode }}{% endif %}{% if visit is not none %}&visit={{ visit }}{% endif %}">older</a>{% endif %}
+    {% if page < pages %}<a class="btn" href="{{ grid_url(filter, page + 1, visit) }}">older</a>{% endif %}
   </div>
 </main>
 {% endblock %}

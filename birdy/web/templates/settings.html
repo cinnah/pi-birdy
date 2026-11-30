@@ -123,8 +123,6 @@
   .msgs .msg:last-child { margin-bottom: 0; }
   .group { margin-top: 28px; }
   .part-head + .group { margin-top: 22px; }
-  .group > header { display: flex; align-items: baseline; gap: 12px; padding: 0 0 10px; border-bottom: 1px solid var(--rule-strong); }
-  .group > header p { margin: 0; font-size: 13px; color: var(--dim); }
 
   .row {
     display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 16px; align-items: center;
@@ -250,15 +248,43 @@
 <p class="explain">{{ text }} <code class="key">{{ key }}</code></p>
 {%- endmacro %}
 
-{% macro num(name, key, label, text, min, max, step, unit="", log=false) -%}
-<div class="row {{ 'error' if error_field == name else '' }}">
+{# the error line under a row; `fields` = the form fields whose error belongs to that row #}
+{% macro err(fields) -%}
+{% if error_field in fields %}<div class="hint error">{{ error_message }}</div>{% endif %}
+{%- endmacro %}
+
+{# a setting row: the label, then the caller's control, explain line and extras; `also` = a second field shown in it #}
+{% macro row(name, label, also=none) -%}
+{% set fields = (name, also) if also else (name,) %}
+<div class="row {{ 'error' if error_field in fields else '' }}">
   <label for="{{ name }}">{{ label }}</label>
+  {{ caller() }}
+</div>
+{{ err(fields) }}
+{%- endmacro %}
+
+{% macro num(name, key, label, text, min, max, step, unit="", log=false) -%}
+{% call row(name, label) %}
   <span class="val"><input type="number" id="{{ name }}" name="{{ name }}" min="{{ min }}" max="{{ max }}" step="{{ step }}" value="{{ v[name] }}" inputmode="decimal"><span class="unit">{{ unit }}</span></span>
   {{ explain(text, key) }}
   {% if log %}<input type="range" min="0" max="1000" step="1" data-pair="{{ name }}" data-log="{{ min }},{{ max }},{{ step }}" aria-label="{{ label }} slider">
   {% else %}<input type="range" min="{{ min }}" max="{{ max }}" step="{{ step }}" value="{{ v[name] }}" data-pair="{{ name }}" aria-label="{{ label }} slider">{% endif %}
-</div>
-{% if error_field == name %}<div class="hint error">{{ error_message }}</div>{% endif %}
+{% endcall %}
+{%- endmacro %}
+
+{% macro switch(name, key, label, text) -%}
+{% call row(name, label) %}
+  <input class="switch" type="checkbox" id="{{ name }}" name="{{ name }}" value="on" {{ 'checked' if v[name] else '' }}>
+  {{ explain(text, key) }}
+{% endcall %}
+{%- endmacro %}
+
+{# a part's folded set-up steps; the caller gives the <ol> (and any note after it) #}
+{% macro howto(open=false) -%}
+<details class="howto"{{ ' open' if open else '' }}>
+  <summary>How to set this up</summary>
+  {{ caller() }}
+</details>
 {%- endmacro %}
 
 {% block body %}
@@ -320,8 +346,7 @@
       <h2 id="camera-h">Camera</h2>
       <p>The Pi camera at the window: when it takes a photo, what counts as a bird, and what it keeps.</p>
     </header>
-    <details class="howto">
-      <summary>How to set this up</summary>
+    {% call howto() %}
       <ol>
         <li><span>Point the camera at the feeder and look at the live picture on this page.</span></li>
         <li><span>Draw the <b>watch area</b> on the picture: tap to add corners around the feeder and the perches, and leave out the sky, moving branches and the street.</span></li>
@@ -329,7 +354,7 @@
         <li><span>Under <b>Place</b>, give the feeder a name and its location, so birdy sleeps at night and knows which birds live near you.</span></li>
         <li><span>Press <b>Save</b>. The other settings can stay as they are until the photos show a reason to change them.</span></li>
       </ol>
-    </details>
+    {% endcall %}
     <section class="group">
       <header><h3 class="head">Motion</h3><p>What counts as movement</p></header>
       {{ num("pixel_threshold", "motion.pixel_threshold", "Pixel change needed",
@@ -356,20 +381,16 @@
       <button class="btn" type="submit" form="species-refresh" {{ '' if has_species_list else 'disabled' }}>Refresh the list now</button>
       <p class="hint">Local species list: {{ species_list }}. It is fetched again by itself when the location or radius changes.</p>
     </div>
-      <div class="row {{ 'error' if error_field == 'species_include' else '' }}">
-        <label for="species_include">Add to local list</label>
+      {% call row("species_include", "Add to local list") %}
         <span></span>
         {{ explain("Birds that should always be a candidate, even if iNaturalist has not seen them near you. Latin or common name, one per line.", "species.include") }}
         <textarea id="species_include" name="species_include" rows="4" placeholder="one species per line">{{ v['species_include'] }}</textarea>
-      </div>
-      {% if error_field == 'species_include' %}<div class="hint error">{{ error_message }}</div>{% endif %}
-      <div class="row {{ 'error' if error_field == 'species_exclude' else '' }}">
-        <label for="species_exclude">Remove from local list</label>
+      {% endcall %}
+      {% call row("species_exclude", "Remove from local list") %}
         <span></span>
         {{ explain("Birds that should never be named, even if iNaturalist reports them near you. Latin or common name, one per line.", "species.exclude") }}
         <textarea id="species_exclude" name="species_exclude" rows="4" placeholder="one species per line">{{ v['species_exclude'] }}</textarea>
-      </div>
-      {% if error_field == 'species_exclude' %}<div class="hint error">{{ error_message }}</div>{% endif %}
+      {% endcall %}
     </section>
 
     <section class="group">
@@ -380,22 +401,18 @@
 
     <section class="group">
       <header><h3 class="head">Place</h3><p>Where the feeder is, and when the camera is awake</p></header>
-    <div class="row {{ 'error' if error_field == 'site_name' else '' }}">
-      <label for="site_name">Feeder name</label>
-      <span></span>
-      {{ explain("What this feeder is called, in messages and on the gallery.", "site.name") }}
-      <input class="wide" type="text" id="site_name" name="site_name" value="{{ v['site_name'] }}" autocomplete="off" placeholder="Kitchen window">
-    </div>
-    {% if error_field == 'site_name' %}<div class="hint error">{{ error_message }}</div>{% endif %}
-      <div class="row {{ 'error' if error_field in ('lat', 'lon') else '' }}">
-        <label for="lat">Location</label>
+      {% call row("site_name", "Feeder name") %}
+        <span></span>
+        {{ explain("What this feeder is called, in messages and on the gallery.", "site.name") }}
+        <input class="wide" type="text" id="site_name" name="site_name" value="{{ v['site_name'] }}" autocomplete="off" placeholder="Kitchen window">
+      {% endcall %}
+      {% call row("lat", "Location", also="lon") %}
         <span class="pair">
           <label>lat<input type="text" id="lat" name="lat" placeholder="38.72" value="{{ v['lat'] }}" inputmode="decimal"></label>
           <label>lon<input type="text" id="lon" name="lon" placeholder="-9.14" value="{{ v['lon'] }}" inputmode="decimal"></label>
         </span>
         {{ explain("Used to work out sunrise and sunset, and which birds live near you. Leave both empty to capture day and night.", "site.lat · site.lon") }}
-      </div>
-      {% if error_field in ('lat', 'lon') %}<div class="hint error">{{ error_message }}</div>{% endif %}
+      {% endcall %}
       {{ num("margin_minutes", "daylight.margin_minutes", "Daylight margin",
              "Start this long before sunrise and stop this long after sunset.", 0, 180, 5, "min") }}
     </section>
@@ -413,8 +430,7 @@
       <span class="part-state {{ 'on' if alerts_enabled else '' }}">Telegram {{ 'on' if alerts_enabled else 'off' }}</span>
       <p>One Telegram message with the best photo for every bird visit.</p>
     </header>
-    <details class="howto" {{ '' if (token_set and v['chat_id']) else 'open' }}>
-      <summary>How to set this up</summary>
+    {% call howto(open=not (token_set and v['chat_id'])) %}
       <ol>
         <li><span>Install <b>Telegram</b> on your phone if you don't have it.</span></li>
         <li><span>In Telegram, search for <b>@BotFather</b>, open it and send <b>/newbot</b>. Answer its two questions: a name, then a user name ending in "bot".</span></li>
@@ -425,39 +441,28 @@
         <li><span>Press <b>Send test message</b>. It should arrive in Telegram within a few seconds.</span></li>
       </ol>
       <p>For several people: make a Telegram group, add the bot to it, write a message in the group, then pick the group with Find my chat.</p>
-    </details>
-    <div class="row {{ 'error' if error_field == 'telegram_enabled' else '' }}">
-      <label for="telegram_enabled">Send messages</label>
-      <input class="switch" type="checkbox" id="telegram_enabled" name="telegram_enabled" value="on" {{ 'checked' if v['telegram_enabled'] else '' }}>
-      {{ explain("One Telegram message per bird visit. Needs the bot token and the chat below.", "telegram.enabled") }}
-    </div>
-    {% if error_field == 'telegram_enabled' %}<div class="hint error">{{ error_message }}</div>{% endif %}
-    <div class="row {{ 'error' if error_field == 'bot_token' else '' }}">
-      <label for="bot_token">Bot token</label>
+    {% endcall %}
+    {{ switch("telegram_enabled", "telegram.enabled", "Send messages",
+              "One Telegram message per bird visit. Needs the bot token and the chat below.") }}
+    {% call row("bot_token", "Bot token") %}
       <span class="part-state {{ 'on' if token_set else '' }}">{{ 'set' if token_set else 'not set' }}</span>
       {{ explain("In Telegram, open @BotFather, send it /newbot and paste the token it gives you. It stays on the Pi and is never shown again.", "telegram.bot_token") }}
       <input class="wide" type="password" id="bot_token" name="bot_token" value="" autocomplete="new-password" spellcheck="false" placeholder="{{ 'leave empty to keep the stored token' if token_set else 'paste the token' }}">
-    </div>
-    {% if error_field == 'bot_token' %}<div class="hint error">{{ error_message }}</div>{% endif %}
-    <div class="row {{ 'error' if error_field == 'chat_id' else '' }}">
-      <label for="chat_id">Chat</label>
+    {% endcall %}
+    {% call row("chat_id", "Chat") %}
       <span class="val"><input class="id" type="text" id="chat_id" name="chat_id" value="{{ v['chat_id'] }}" inputmode="numeric" autocomplete="off" placeholder="chat id"></span>
       {{ explain("Who gets the messages. Save the token, send your bot any message in Telegram, then press Find my chat.", "telegram.chat_id") }}
       <div class="chips">
         <button class="btn sm" type="submit" form="telegram-chats" {{ '' if token_set else 'disabled' }}>Find my chat</button>
         {% for cid, name, text in chat_candidates %}<button type="button" class="chip" data-chat="{{ cid }}" aria-pressed="false">{{ name or 'chat' }} · {{ cid }}</button>{% endfor %}
       </div>
-    </div>
-    {% if error_field == 'chat_id' %}<div class="hint error">{{ error_message }}</div>{% endif %}
-    <div class="row {{ 'error' if error_field == 'base_url' else '' }}">
-      <label for="base_url">Link in messages</label>
+    {% endcall %}
+    {% call row("base_url", "Link in messages") %}
       <span></span>
       {{ explain("The address of this site as your phone reaches it at home. Each message links back to the photos of that bird.", "telegram.base_url") }}
       <input class="wide" type="text" id="base_url" name="base_url" value="{{ v['base_url'] }}" inputmode="url" autocomplete="off" spellcheck="false" placeholder="http://birdy.local:8000">
-    </div>
-    {% if error_field == 'base_url' %}<div class="hint error">{{ error_message }}</div>{% endif %}
-    <div class="row {{ 'error' if error_field == 'no_alert' else '' }}">
-      <label for="no_alert">No message for</label>
+    {% endcall %}
+    {% call row("no_alert", "No message for") %}
       <span></span>
       {{ explain("Every bird that gets a name sends a message. The birds listed here stay quiet. One per line.", "telegram.no_alert") }}
       <textarea id="no_alert" name="no_alert" rows="4" placeholder="one species per line">{{ v['no_alert'] }}</textarea>
@@ -465,8 +470,7 @@
         <span class="key">{{ 'seen so far · tap to silence or bring back' if species_seen else 'no species seen yet' }}</span>
         {% for s in species_seen %}<button type="button" class="chip" data-species="{{ s }}" aria-pressed="false">{{ s }}</button>{% endfor %}
       </div>
-    </div>
-    {% if error_field == 'no_alert' %}<div class="hint error">{{ error_message }}</div>{% endif %}
+    {% endcall %}
     {{ num("cooldown_minutes", "telegram.cooldown_minutes", "Quiet time per species",
            "After a message, wait this long before the next one for the same species. 0 sends one for every visit. A species seen for the first time always gets through.", 0, 1440, 5, "min", true) }}
     <div class="action">
@@ -486,8 +490,7 @@
       {% endif %}
       <p>{{ xcam.model or 'A second camera' }} on USB at the same window, fired once for each bird the Pi camera sees.</p>
     </header>
-    <details class="howto">
-      <summary>How to set this up</summary>
+    {% call howto() %}
       <ol>
         <li><span>Put the camera on a tripod at the same window, aimed at the feeder, and plug it into the Pi with a <b>USB cable</b>. Power it from the mains: a battery runs out within a day.</span></li>
         <li><span>On the camera: switch <b>auto power off</b> off, set the lens to <b>manual focus</b> and focus on the feeder by hand.</span></li>
@@ -496,15 +499,12 @@
         <li><span>Drag a box around the feeder on the test frame, with some room for a bird beside it, and press <b>Save</b>.</span></li>
       </ol>
       <p>Optional: put the camera in <b>Tv</b> mode and switch on <b>Shutter speed by light</b>, so birds stay sharp when the light changes.</p>
-    </details>
+    {% endcall %}
     {% if status.dslr and status.dslr.can_capture == false %}
     <div class="msg bad" role="status" style="margin: 14px 0 0">{{ xcam.model or 'This camera' }} cannot be fired over USB: it only lets a computer download its photos. birdy cannot use it as the extra camera.</div>
     {% endif %}
-    <div class="row {{ 'error' if error_field == 'dslr_enabled' else '' }}">
-      <label for="dslr_enabled">Use {{ xcam.the }}</label>
-      <input class="switch" type="checkbox" id="dslr_enabled" name="dslr_enabled" value="on" {{ 'checked' if v['dslr_enabled'] else '' }}>
-      {{ explain("When a bird is seen, also take a photo with " ~ xcam.the ~ " and use it when the bird is in it. Off: the Pi camera works alone.", "dslr.enabled") }}
-    </div>
+    {{ switch("dslr_enabled", "dslr.enabled", "Use " ~ xcam.the,
+              "When a bird is seen, also take a photo with " ~ xcam.the ~ " and use it when the bird is in it. Off: the Pi camera works alone.") }}
     <div class="row {{ 'error' if error_field == 'dslr_auto_shutter' else '' }}">
       <label for="dslr_auto_shutter">Shutter speed by light</label>
       {% set shutter_cap = status.dslr.shutter if status.dslr else none %}
@@ -522,13 +522,11 @@
     <dialog class="xlb" id="xlb" aria-label="Test frame, full size"><img id="xlb-img" alt="Test frame from the extra camera, full size" data-src="/settings/dslr-frame.jpg?full=1&t={{ dslr_frame }}"></dialog>
     <p class="hint">Test frame from {{ dslr_frame_at | local_time("minute") }}. The box is the feeder region below: drag on the frame to redraw it, then Save. Click the frame to see it full size.</p>
     {% endif %}
-    <div class="row {{ 'error' if error_field == 'dslr_region' else '' }}">
-      <label for="dslr_region">Feeder region</label>
+    {% call row("dslr_region", "Feeder region") %}
       <span></span>
       {{ explain("The part of " ~ xcam.the ~ "'s frame searched for the bird: x, y, width, height as fractions of the frame. Frame the feeder tightly: take a test frame above and drag a box on it; the numbers fill in by themselves.", "dslr.region") }}
       <input class="wide" type="text" id="dslr_region" name="dslr_region" value="{{ v['dslr_region'] }}" autocomplete="off" spellcheck="false" placeholder="0, 0, 1, 1">
-    </div>
-    {% if error_field == 'dslr_region' %}<div class="hint error">{{ error_message }}</div>{% endif %}
+    {% endcall %}
     {{ num("dslr_daily_cap", "dslr.daily_cap", "Shots per day, at most",
            xcam.The ~ " stops firing for the day after this many shots; the Pi camera carries on.", 1, 2000, 1, "/day") }}
   </section>
@@ -539,8 +537,7 @@
       <span class="part-state {{ 'on' if publish_on else '' }}">Publishing {{ 'on' if publish_on else 'off' }}</span>
       <p>The best photos of each day, sent to a public gallery page shared with other feeders.</p>
     </header>
-    <details class="howto" {{ '' if publish_on else 'open' }}>
-      <summary>How to set this up</summary>
+    {% call howto(open=not publish_on) %}
       <ol>
         <li><span>Ask the gallery's keeper to add your feeder. Agree on a short <b>feeder id</b> with them and ask for the <b>server address</b>.</span></li>
         <li><span>Fill in <b>Gallery server</b> and <b>Feeder id</b> below and press <b>Save</b>.</span></li>
@@ -549,35 +546,25 @@
         <li><span>Switch <b>Publish to the gallery</b> on and press <b>Save</b>. The first photos appear on the gallery within a few minutes.</span></li>
       </ol>
       <p>On the photo grid, <b>Publish</b> and <b>Hide</b> under each photo overrule birdy's own pick.</p>
-    </details>
-    <div class="row {{ 'error' if error_field == 'publish_enabled' else '' }}">
-      <label for="publish_enabled">Publish to the gallery</label>
-      <input class="switch" type="checkbox" id="publish_enabled" name="publish_enabled" value="on" {{ 'checked' if v['publish_enabled'] else '' }}>
-      {{ explain("Send the best bird photos to the gallery, a few minutes after they are taken. Needs the server below and its keeper's go-ahead.", "publish.enabled") }}
-    </div>
-    {% if error_field == 'publish_enabled' %}<div class="hint error">{{ error_message }}</div>{% endif %}
-    <div class="row {{ 'error' if error_field == 'publish_host' else '' }}">
-      <label for="publish_host">Gallery server</label>
+    {% endcall %}
+    {{ switch("publish_enabled", "publish.enabled", "Publish to the gallery",
+              "Send the best bird photos to the gallery, a few minutes after they are taken. Needs the server below and its keeper's go-ahead.") }}
+    {% call row("publish_host", "Gallery server") %}
       <span></span>
       {{ explain("The address of the gallery's server, as its keeper gave it to you.", "publish.host") }}
       <input class="wide" type="text" id="publish_host" name="publish_host" value="{{ v['publish_host'] }}" autocomplete="off" spellcheck="false" inputmode="url" placeholder="gallery.example.org">
-    </div>
-    {% if error_field == 'publish_host' %}<div class="hint error">{{ error_message }}</div>{% endif %}
-    <div class="row {{ 'error' if error_field == 'publish_site_id' else '' }}">
-      <label for="publish_site_id">Feeder id</label>
+    {% endcall %}
+    {% call row("publish_site_id", "Feeder id") %}
       <span class="val"><input class="id" type="text" id="publish_site_id" name="publish_site_id" value="{{ v['publish_site_id'] }}" autocomplete="off" spellcheck="false" placeholder="home"></span>
       {{ explain("This feeder's short name on the gallery, agreed with its keeper: lowercase letters, digits and dashes.", "publish.site_id") }}
-    </div>
-    {% if error_field == 'publish_site_id' %}<div class="hint error">{{ error_message }}</div>{% endif %}
-    <div class="row {{ 'error' if error_field in ('publish_user', 'publish_remote_dir') else '' }}">
-      <label for="publish_user">Account and folder</label>
+    {% endcall %}
+    {% call row("publish_user", "Account and folder", also="publish_remote_dir") %}
       <span class="pair">
         <label>user<input type="text" id="publish_user" name="publish_user" value="{{ v['publish_user'] }}" autocomplete="off" spellcheck="false" placeholder="birdy"></label>
         <label>folder<input type="text" id="publish_remote_dir" name="publish_remote_dir" value="{{ v['publish_remote_dir'] }}" autocomplete="off" spellcheck="false" placeholder="/"></label>
       </span>
       {{ explain("Leave these as they are unless the gallery's keeper says otherwise.", "publish.user · publish.remote_dir") }}
-    </div>
-    {% if error_field in ('publish_user', 'publish_remote_dir') %}<div class="hint error">{{ error_message }}</div>{% endif %}
+    {% endcall %}
     <div class="row">
       <label for="publish_key_line">This feeder's key</label>
       <span></span>

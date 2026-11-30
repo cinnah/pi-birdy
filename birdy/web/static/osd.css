@@ -13,14 +13,12 @@
   color-scheme: light;
   /* day: reflective LCD */
   --ground: #c9cebd;
-  --ground-2: #bec4b0;
   --ink: #141812;
   --dim: #434a3e;
   --rule: #99a08f;
   --rule-strong: #6f7766;
   --seg-off: #b1b8a3;
   --signal: #141812;          /* LCD has no colour: "lit" is dark ink */
-  --on-signal: #c9cebd;
   --primary: #ffb000;         /* the one printed sticker: the save button */
   --on-primary: #141812;
   --rec: #a3201a;
@@ -44,14 +42,12 @@
     color-scheme: dark;
     /* night: IR OSD */
     --ground: #0c0d0c;
-    --ground-2: #131513;
     --ink: #f2f2ee;
     --dim: #9aa39d;
     --rule: #2b2f2c;
     --rule-strong: #4a504b;
     --seg-off: #232724;
     --signal: #ffb000;
-    --on-signal: #0c0d0c;
     --primary: #ffb000;
     --on-primary: #0c0d0c;
     --rec: #ff4d3d;
@@ -76,7 +72,7 @@ a { color: inherit; text-underline-offset: 3px; text-decoration-thickness: 1px; 
 a:hover { text-decoration-thickness: 2px; }
 :focus-visible { outline: 2px solid var(--signal); outline-offset: 2px; }
 img { max-width: 100%; }
-code, .mono { font-family: var(--mono); font-stretch: 87.5%; }
+code { font-family: var(--mono); font-stretch: 87.5%; }
 
 /* ── OSD strip ─────────────────────────────────────────────── */
 .strip {
@@ -123,8 +119,11 @@ code, .mono { font-family: var(--mono); font-stretch: 87.5%; }
   margin: 0; font: 700 12px/1 var(--mono); font-stretch: 87.5%;
   letter-spacing: 0.14em; text-transform: uppercase;
 }
-.dim { color: var(--dim); }
 .key { font: 400 11px/1.3 var(--mono); font-stretch: 87.5%; color: var(--dim); letter-spacing: 0.02em; }
+
+/* a page section's head (setup, species): title and a one-line note on a rule */
+.group > header { display: flex; align-items: baseline; gap: 12px; padding: 0 0 10px; border-bottom: 1px solid var(--rule-strong); }
+.group > header p { margin: 0; font-size: 13px; color: var(--dim); }
 
 /* messages: an OSD line, not a toast */
 .msg {
