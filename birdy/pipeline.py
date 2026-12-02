@@ -231,9 +231,9 @@ class Pipeline:
         rel = dslr_rel(path.relative_to(self._store.photos_dir))
         age = (datetime.now(timezone.utc) - captured_at).total_seconds()
         # Asked for every bird, fresh or not: it also follows where one visit ends and the next begins.
-        allowed = (not v.is_bird or self._visit_allows_shot(captured_at, cfg)) or manual
+        within_limit = self._visit_allows_shot(captured_at, cfg) if v.is_bird else True
         if age <= FRESH_SECONDS:
-            if not allowed:
+            if not (within_limit or manual):
                 log.info("capture %d: no extra-camera shot, %d this visit already", capture_id, self._visit_shots)
                 return FirstLook(crop, v, None)
             took = self._dslr_shot(capture_id, rel, cfg, lux)
@@ -304,14 +304,14 @@ class Pipeline:
         except ValueError:
             return EXPOSURE_K_DEFAULT
 
-    def _dslr_shot(self, capture_id: int, rel: Path, cfg=None, lux: float | None = None) -> float | None:
+    def _dslr_shot(self, capture_id: int, rel: Path, cfg, lux: float | None = None) -> float | None:
         """Fire the DSLR into photos/`rel`; the seconds taken, or None when it failed (no file is left).
         With `dslr.auto_shutter` and a light reading, the shutter speed is picked first and the
         frame's brightness then corrects the exposure constant for the next shot."""
         dest = self._store.photos_dir / rel
         shutter, k = None, None
         # getattr: test doubles; a camera known to refuse the setting keeps its own speed (and k is left alone)
-        if cfg is not None and cfg.dslr.auto_shutter and lux is not None and getattr(self._dslr, "accepts_shutter", True):
+        if cfg.dslr.auto_shutter and lux is not None and getattr(self._dslr, "accepts_shutter", True):
             k = self._exposure_k()
             shutter = pick_shutter(lux, k)
         try:
