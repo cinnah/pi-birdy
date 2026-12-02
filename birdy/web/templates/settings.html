@@ -529,6 +529,8 @@
     {% endcall %}
     {{ num("dslr_daily_cap", "dslr.daily_cap", "Shots per day, at most",
            xcam.The ~ " stops firing for the day after this many shots; the Pi camera carries on.", 1, 2000, 1, "/day") }}
+    {{ num("dslr_shots_per_visit", "dslr.shots_per_visit", "Shots per visit, at most",
+           xcam.The ~ " fires for the first bird photos of a visit only, to spare its shutter; the later photos of that visit keep the Pi photo. 0 = every bird photo.", 0, 50, 1, "/visit") }}
   </section>
 
   <section class="part" id="gallery" aria-labelledby="gallery-h">

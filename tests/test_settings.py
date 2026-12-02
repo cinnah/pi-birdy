@@ -135,6 +135,7 @@ FORM = {
     "per_species_per_day": "3",
     "dslr_region": "0, 0, 1, 1",
     "dslr_daily_cap": "200",
+    "dslr_shots_per_visit": "0",
 }
 
 
@@ -490,3 +491,10 @@ def test_dslr_auto_shutter_switch_parses_and_saves(config_path, config):
     assert config.dslr.auto_shutter is False and parse_settings_form(FORM).dslr_auto_shutter is False
     new = save_settings(config_path, config, parse_settings_form({**FORM, "dslr_auto_shutter": "on"}))
     assert new.dslr.auto_shutter is True
+
+
+def test_dslr_shots_per_visit_parses_and_saves(config_path, config):
+    patch = parse_settings_form({**FORM, "dslr_shots_per_visit": "3"})
+    assert patch.dslr_shots_per_visit == 3
+    new = save_settings(config_path, config, patch)
+    assert new.dslr.shots_per_visit == 3 and load_config(config_path).dslr.shots_per_visit == 3

@@ -121,6 +121,7 @@ class DslrConfig:
     region: tuple[float, float, float, float]   # live; x, y, w, h fractions of the DSLR frame the detector searches
     daily_cap: int                              # live; maximum DSLR shots per local day
     auto_shutter: bool                          # live; pick the DSLR's shutter speed from the Pi camera's light reading
+    shots_per_visit: int = 0                    # live; DSLR shots per visit at most (0 = every bird photo)
 
 
 @dataclass(frozen=True)
@@ -362,6 +363,8 @@ def load_config(path: Path) -> Config:
     dslr_cap = _num(ds, "dslr", "daily_cap", 200, int)
     dslr_auto = _bool(ds, "dslr", "auto_shutter", False)
     _check(1 <= dslr_cap <= 2000, "dslr.daily_cap must be between 1 and 2000")
+    dslr_per_visit = _num(ds, "dslr", "shots_per_visit", 0, int)
+    _check(0 <= dslr_per_visit <= 50, "dslr.shots_per_visit must be between 0 and 50")
 
     return Config(
         site=SiteConfig(name=str(site["name"]), lat=lat, lon=lon),
@@ -405,5 +408,8 @@ def load_config(path: Path) -> Config:
             enabled=pub_enabled, host=pub_host, user=pub_user, remote_dir=pub_remote, site_id=pub_site,
             ssh_key=pub_key, min_confidence=pub_min, per_species_per_day=pub_n,
         ),
-        dslr=DslrConfig(enabled=dslr_enabled, region=dslr_region, daily_cap=dslr_cap, auto_shutter=dslr_auto),
+        dslr=DslrConfig(
+            enabled=dslr_enabled, region=dslr_region, daily_cap=dslr_cap, auto_shutter=dslr_auto,
+            shots_per_visit=dslr_per_visit,
+        ),
     )

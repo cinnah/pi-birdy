@@ -1249,3 +1249,65 @@ def test_the_log_says_how_long_after_the_photo_the_extra_camera_fired(store, liv
     with caplog.at_level(logging.INFO, logger="birdy.pipeline"):
         c = run_one(store, live, StagedClassifier(), FakeDslr(), fresh() - timedelta(seconds=3))
     assert f"capture {c.id}: extra camera fired 3." in caplog.text and "s after the photo" in caplog.text
+
+
+def visit_limit(live, limit, gap=60):
+    cfg = live.get()
+    live.replace(dataclasses.replace(
+        cfg, dslr=dataclasses.replace(cfg.dslr, enabled=True, shots_per_visit=limit),
+        visits=dataclasses.replace(cfg.visits, gap_seconds=gap),
+    ))
+
+
+def birds_at(store, live, dslr, seconds_ago, clf=None, manual=()):
+    """One pipeline, a bird photo taken each of `seconds_ago` before now; the captures, in that order."""
+    p = Pipeline(store, clf or StagedClassifier(), live, dslr=dslr)
+    now, out = fresh(), []
+    for i, s in enumerate(seconds_ago):
+        ev = add_at(store, now - timedelta(seconds=s))
+        p.process(ev.capture_id, ev.path, ev.captured_at, manual=i in manual)
+        out.append(store.get(ev.capture_id))
+    return out
+
+
+def test_shots_per_visit_stops_the_extra_camera_after_that_many(store, live, caplog):
+    visit_limit(live, 2)
+    dslr = FakeDslr()
+    with caplog.at_level(logging.INFO, logger="birdy.pipeline"):
+        a, b, c = birds_at(store, live, dslr, [3, 2, 1])
+    assert len(dslr.shots) == 2
+    assert a.dslr_path and b.dslr_path and c.dslr_path is None and c.is_bird is True and c.photo == c.path
+    assert f"capture {c.id}: no extra-camera shot, 2 this visit already" in caplog.text
+
+
+def test_shots_per_visit_starts_again_with_the_next_visit(store, live):
+    visit_limit(live, 1, gap=5)
+    dslr = FakeDslr()
+    a, b, c = birds_at(store, live, dslr, [9, 8, 1])      # c comes 7 s after b: past the gap, a new visit
+    assert a.dslr_path and b.dslr_path is None and c.dslr_path and len(dslr.shots) == 2
+
+
+def test_shots_per_visit_zero_is_no_limit(store, live):
+    visit_limit(live, 0)
+    dslr = FakeDslr()
+    birds_at(store, live, dslr, [4, 3, 2, 1])
+    assert len(dslr.shots) == 4
+
+
+def test_a_photo_taken_by_hand_fires_past_the_visit_limit(store, live):
+    visit_limit(live, 1)
+    dslr = FakeDslr()
+    a, b = birds_at(store, live, dslr, [2, 1], manual={1})
+    assert len(dslr.shots) == 2 and b.dslr_path
+
+
+def test_a_failed_shot_does_not_use_up_the_visit_limit(store, live):
+    visit_limit(live, 1)
+    dslr = FakeDslr(fail=True)
+    p = Pipeline(store, StagedClassifier(), live, dslr=dslr)
+    now = fresh()
+    a, b = add_at(store, now - timedelta(seconds=2)), add_at(store, now - timedelta(seconds=1))
+    p.process(a.capture_id, a.path, a.captured_at)
+    dslr.fail = False
+    p.process(b.capture_id, b.path, b.captured_at)
+    assert store.get(a.capture_id).dslr_path is None and store.get(b.capture_id).dslr_path

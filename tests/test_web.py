@@ -256,6 +256,7 @@ def _base_form():
         "per_species_per_day": "3",
         "dslr_region": "0, 0, 1, 1",
         "dslr_daily_cap": "200",
+        "dslr_shots_per_visit": "0",
     }
 
 
@@ -1477,3 +1478,10 @@ def test_extra_camera_part_says_what_the_camera_can_do(store, state, live, confi
 
     _, html = _caps_page(store, state, live, config_path, can_capture=False)
     assert "cannot be fired over USB" in html
+
+
+def test_settings_page_saves_the_shots_per_visit_limit(client, live):
+    assert 'name="dslr_shots_per_visit"' in client.get("/settings").text
+    r = post_settings(client, dslr_shots_per_visit="2")
+    assert r.status_code in (200, 303) and live.get().dslr.shots_per_visit == 2
+    assert post_settings(client, dslr_shots_per_visit="51").status_code == 422

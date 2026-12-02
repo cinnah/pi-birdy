@@ -383,6 +383,7 @@ def create_app(
                 "dslr_auto_shutter": cfg.dslr.auto_shutter,
                 "dslr_region": ", ".join(f"{x:g}" for x in cfg.dslr.region),
                 "dslr_daily_cap": cfg.dslr.daily_cap,
+                "dslr_shots_per_visit": cfg.dslr.shots_per_visit,
             }
         )
         roi = values.get("roi", "")

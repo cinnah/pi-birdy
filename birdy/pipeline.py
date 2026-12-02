@@ -103,6 +103,10 @@ class Pipeline:
         # 'pending' until the slow stage stores it, and nothing else may pick it up meanwhile.
         self._claimed: set[int] = set()
         self._claim_lock = threading.Lock()
+        # dslr.shots_per_visit: the newest bird photo seen and the shots since the run of bird
+        # photos it belongs to began (in memory: a restart starts a new count).
+        self._last_bird_at: datetime | None = None
+        self._visit_shots = 0
         self._sweep_interval = sweep_interval
         self._tick_interval = tick_interval
         self._next_tick = time.monotonic()
@@ -226,12 +230,29 @@ class Pipeline:
             return FirstLook(crop, v, None)
         rel = dslr_rel(path.relative_to(self._store.photos_dir))
         age = (datetime.now(timezone.utc) - captured_at).total_seconds()
+        # Asked for every bird, fresh or not: it also follows where one visit ends and the next begins.
+        allowed = (not v.is_bird or self._visit_allows_shot(captured_at, cfg)) or manual
         if age <= FRESH_SECONDS:
+            if not allowed:
+                log.info("capture %d: no extra-camera shot, %d this visit already", capture_id, self._visit_shots)
+                return FirstLook(crop, v, None)
             took = self._dslr_shot(capture_id, rel, cfg, lux)
             if took is not None:              # the number to watch: a bird leaves within seconds
                 log.info("capture %d: extra camera fired %.1f s after the photo", capture_id, age)
+                self._visit_shots += v.is_bird
             return FirstLook(crop, v, rel if took is not None else None, took or 0.0)
         return FirstLook(crop, v, rel if (self._store.photos_dir / rel).is_file() else None)
+
+    def _visit_allows_shot(self, captured_at: datetime, cfg) -> bool:
+        """`dslr.shots_per_visit` (0 = no limit): whether this bird photo may still get a frame.
+        The shot comes before the photo has a visit, so a visit is counted here the way `Visits`
+        forms one: bird photos no more than `visits.gap_seconds` apart."""
+        last = self._last_bird_at
+        if last is None or (captured_at - last).total_seconds() > cfg.visits.gap_seconds:
+            self._visit_shots = 0
+        self._last_bird_at = captured_at if last is None else max(last, captured_at)
+        limit = cfg.dslr.shots_per_visit
+        return not limit or self._visit_shots < limit
 
     def _name_bird(self, capture_id: int, path: Path, first: FirstLook, cfg):
         """The slow stage after a first look: the species from the extra camera's frame when the

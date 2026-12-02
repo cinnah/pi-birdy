@@ -94,5 +94,8 @@ region = [0.0, 0.0, 1.0, 1.0]     # live; x, y, w, h (fractions of the DSLR fram
                                   # Frame the feeder tightly: a bird should be >= ~10 % of the region's width.
                                   # `birdy dslr shot` saves a test frame with this region drawn.
 daily_cap = 200                   # live; DSLR shots per local day (1-2000), a guard for the shutter
+shots_per_visit = 0               # live; DSLR shots per visit at most (0-50; 0 = every bird photo): the first bird
+                                  # photos of a visit get a frame, the later ones keep the Pi photo. A visit here is
+                                  # bird photos no more than visits.gap_seconds apart.
 auto_shutter = false              # live; set the shutter speed before each shot from the Pi camera's light reading
                                   # (1/500 in good light down to 1/60); the DSLR must be in Tv (shutter priority) mode

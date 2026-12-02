@@ -366,6 +366,7 @@ def test_dslr_defaults(tmp_path):
     assert cfg.dslr.enabled is False
     assert cfg.dslr.region == (0.0, 0.0, 1.0, 1.0)
     assert cfg.dslr.daily_cap == 200
+    assert cfg.dslr.shots_per_visit == 0      # no limit
 
 
 def test_dslr_values(tmp_path):
@@ -382,8 +383,16 @@ def test_dslr_values(tmp_path):
     "daily_cap = 0",
     "daily_cap = 2001",
     "daily_cap = 1.5",
+    "shots_per_visit = -1",
+    "shots_per_visit = 51",
+    "shots_per_visit = 1.5",
     'enabled = "yes"',
 ])
 def test_dslr_rejects(tmp_path, line):
     with pytest.raises(ConfigError, match="dslr\\."):
         load_config(write(tmp_path, MINIMAL + f"\n[dslr]\n{line}\n"))
+
+
+def test_dslr_shots_per_visit(tmp_path):
+    cfg = load_config(write(tmp_path, MINIMAL + "\n[dslr]\nshots_per_visit = 3\n"))
+    assert cfg.dslr.shots_per_visit == 3

@@ -54,6 +54,7 @@ FIELD_KEYS = {
     "dslr_auto_shutter": "dslr.auto_shutter",
     "dslr_region": "dslr.region",
     "dslr_daily_cap": "dslr.daily_cap",
+    "dslr_shots_per_visit": "dslr.shots_per_visit",
 }
 
 
@@ -95,6 +96,7 @@ class SettingsPatch:
     dslr_region: tuple[float, float, float, float]
     dslr_daily_cap: int
     dslr_auto_shutter: bool
+    dslr_shots_per_visit: int = 0
 
 
 def _plain(value):
@@ -167,7 +169,7 @@ def apply_patch(data: dict, patch: SettingsPatch) -> dict:
     )
     data.setdefault("dslr", {}).update(
         enabled=patch.dslr_enabled, region=list(patch.dslr_region), daily_cap=patch.dslr_daily_cap,
-        auto_shutter=patch.dslr_auto_shutter,
+        auto_shutter=patch.dslr_auto_shutter, shots_per_visit=patch.dslr_shots_per_visit,
     )
     return data
 
@@ -290,4 +292,5 @@ def parse_settings_form(form: Mapping[str, str]) -> SettingsPatch:
         dslr_auto_shutter=form.get("dslr_auto_shutter") is not None,
         dslr_region=_region(form),
         dslr_daily_cap=_num(form, "dslr_daily_cap", int),
+        dslr_shots_per_visit=_num(form, "dslr_shots_per_visit", int),
     )

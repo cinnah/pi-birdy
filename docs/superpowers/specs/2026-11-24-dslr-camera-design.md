@@ -149,6 +149,7 @@ Each of these switches from `c.path` to `c.photo`:
 | `enabled` | `false` | live | use the staged path and fire the DSLR; a switch on `/settings` |
 | `region` | `[0.0, 0.0, 1.0, 1.0]` | live | `x, y, w, h` fractions of the DSLR frame the detector searches |
 | `daily_cap` | `200` | live | maximum DSLR shots per local day (1–2000) |
+| `shots_per_visit` | `0` | live | maximum DSLR shots per visit (0–50, 0 = every bird photo); added 2026-12-02 with the shutter thread, which made every bird photo of a visit fire the camera. Counted in memory by the pipeline over bird photos no more than `visits.gap_seconds` apart (the shot comes before the photo has a visit); a photo taken by hand always fires, a failed shot does not count |
 
 Validation: `region` values in [0, 1], `w` and `h` > 0, `x + w` and `y + h` ≤ 1. All three follow the "adding a tunable key" checklist (`config.py`, `birdy.toml.example`, `settings.py`, `settings.html`); on `/settings`, `enabled` is a switch, `daily_cap` a number field and `region` one text field of four fractions.
 
