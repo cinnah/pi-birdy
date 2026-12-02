@@ -299,10 +299,8 @@ class Pipeline:
             return None                       # Dslr logged it (once per distinct error)
         # A quarter-size decode: enough to know the file is a picture and how bright it is, and
         # several times quicker than the full 15 MP - the next bird's shot waits on this thread.
-        small = cv2.imread(str(dest), cv2.IMREAD_REDUCED_COLOR_4)
+        small = self._decode(capture_id, dest, cv2.IMREAD_REDUCED_COLOR_4)
         if small is None:
-            dest.unlink(missing_ok=True)
-            log.warning("capture %d: the extra-camera frame could not be decoded; using the Pi photo", capture_id)
             return None
         if shutter is not None:
             brightness = frame_brightness(small, cfg.dslr.region)
@@ -318,13 +316,17 @@ class Pipeline:
 
     def _read_frame(self, capture_id: int, rel: Path) -> np.ndarray | None:
         """The extra camera's frame in full, RGB; an unreadable file is removed and None returned."""
-        dest = self._store.photos_dir / rel
-        bgr = cv2.imread(str(dest))
+        bgr = self._decode(capture_id, self._store.photos_dir / rel)
+        return None if bgr is None else cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+
+    @staticmethod
+    def _decode(capture_id: int, dest: Path, flags: int = cv2.IMREAD_COLOR) -> np.ndarray | None:
+        """The extra camera's frame as BGR; a file that is not a picture is removed (None)."""
+        bgr = cv2.imread(str(dest), flags)
         if bgr is None:
             dest.unlink(missing_ok=True)
             log.warning("capture %d: the extra-camera frame could not be decoded; using the Pi photo", capture_id)
-            return None
-        return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+        return bgr
 
     def sweep(self) -> None:
         for c in self._store.pending():
