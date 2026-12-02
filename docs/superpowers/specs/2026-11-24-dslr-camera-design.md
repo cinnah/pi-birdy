@@ -21,7 +21,7 @@ Live view is slower than a real shot and far smaller, so it is not used. The shu
 
 1. The Pi camera keeps motion detection and the bird gate. The 50D fires **once per live bird verdict**, never on plain motion.
 2. When a bird is found in the 50D frame, that frame is the capture's **main photo** (grid, lightbox, gallery, Telegram) and the species model runs on it. Otherwise the Pi photo stays main.
-3. Everything runs **sequentially on the existing pipeline thread**. A second fast thread is deferred (see *Later*).
+3. Everything ran **sequentially on the existing pipeline thread** in the first version. Since 2026-12-02 a second, fast thread takes the verdict and fires the camera (see *Later*).
 
 ## Scope
 
@@ -58,7 +58,7 @@ class Dslr:
 - `info()` runs one `gphoto2` invocation with `--get-config` for `capturetarget`, `imageformat`, `autopoweroff`, `focusmode`, `autoexposuremode`, `iso`, `shuttercounter` and parses each `Current:` line.
 - `status()` is in memory: `ready` after a successful capture or `info()`; `not_connected` when gphoto2 reported no camera (`*** Error: No camera found` / "Could not detect any camera"); `cap_reached`; `error` otherwise. It starts from one `info()` call at service start.
 - Logging: one warning per **distinct** error message (like the detector and species failures), one info line when the camera comes back.
-- Single caller: the pipeline thread. The `birdy dslr` CLI may run while the service does; when both claim the USB device at once, one fails with `DslrError` and its capture falls back to the Pi photo.
+- Callers: the pipeline's shutter thread (and, for a leftover pending row less than 10 s old, its sweep). The `birdy dslr` CLI may run while the service does; when both claim the USB device at once, one fails with `DslrError` and its capture falls back to the Pi photo.
 
 ## Staged classifier — `birdy/classifier.py`
 
@@ -190,6 +190,16 @@ AC adapter; auto power off **Off**; lens on **MF**, focused on the feeder; Large
 4. After a week, compare `dslr_path IS NOT NULL` with `dslr_x IS NOT NULL` over that week: the share of shots with no bird found.
 
 ## Later
+
+**Built 2026-12-02**, for another reason than the one below. Visit 127 (Black Redstart, 13:55): six
+photos about 4 s apart, each taking 8-10 s on the one thread (shot 1.2 s, tile search 3.7 s, BioCLIP
+4 s), so photos 3-6 were 11.3-12.3 s old when their turn came and `FRESH_SECONDS = 10` kept the
+camera from firing: a busy visit only ever got its first one or two frames. Now a `shutter` thread
+gives every queued event its first look (verdict on the Pi crop, then the shot) and passes a small
+`FirstLook` record (no pixels) to the `pipeline` thread, which finds the bird in the frame, names
+it, stores it and updates the visit, in the same order as before. The classifier's lock is split
+in two (gate + detector, species model), so the verdict never waits behind a species run.
+`FRESH_SECONDS` stays as the guard for the backlog and restarts. The original note:
 
 If more than about half of the shots have no bird in the frame, the bird is leaving before the shutter fires. The fix is a second worker thread that runs verdict + DSLR ahead of the species queue (every shot then lands ~1.5–2 s after its Pi photo, also mid-visit, where the sequential design can take 4–5 s). It needs split model locks and competes with BioCLIP for the Pi's cores, so it waits for that measurement.
 

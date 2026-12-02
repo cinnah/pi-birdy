@@ -192,7 +192,7 @@ class TwoStageClassifier:
     species run; `is_bird` is still the fresh verdict. A species is reported when its
     probability meets `species.threshold`.
     With a `species_list`, the species model's candidate set is re-applied (before a species
-    run, under the lock) whenever the `[species]` config or the list's version changed.
+    run, under the species lock) whenever the `[species]` config or the list's version changed.
     A failing detector, species model or candidate refresh is logged once per distinct error
     and skipped (a bird then has no species; a failed refresh is retried on the next bird).
     """
@@ -216,8 +216,12 @@ class TwoStageClassifier:
         self._crops = CropLoader(lores_size, pad)
         self._species_errors: set[str] = set()
         self._detector_errors: set[str] = set()
-        # TFLite interpreters are not thread-safe; the pipeline and the web thread share this object.
+        # TFLite interpreters are not thread-safe; the pipeline's two threads and the web thread
+        # share this object. Two locks, never held together: `_lock` for the gate and the detector,
+        # `_species_lock` for the species model and its candidates - so the fast bird check (and
+        # with it the extra camera's shutter) never waits behind a 3.5 s species run.
         self._lock = threading.Lock()
+        self._species_lock = threading.Lock()
 
     def load_crop(self, image_path: Path, roi_bbox: BBox | None, pad: float | None = None) -> np.ndarray:
         """Decode a still and crop it like `classify` does; RGB."""
@@ -261,7 +265,7 @@ class TwoStageClassifier:
         Only call it for a bird: the species model has no "nothing here" answer (14 % of empty
         frames get a confident name)."""
         cfg = self._live.get()
-        with self._lock:
+        with self._species_lock:
             try:
                 self._refresh_candidates(cfg)
                 fn = getattr(self.species, "top_with_embedding", None)
@@ -296,7 +300,7 @@ class TwoStageClassifier:
         return self.prediction(v, top, emb), top
 
     def _refresh_candidates(self, cfg: Config) -> None:
-        """Re-apply the candidate set when the `[species]` config or the local list changed. Caller holds the lock."""
+        """Re-apply the candidate set when the `[species]` config or the local list changed. Caller holds `_species_lock`."""
         if self.species_list is None:
             return
         # version is read before candidates(): a reload in between gives one redundant recompute, never a stale set.
@@ -309,7 +313,7 @@ class TwoStageClassifier:
 
     def apply_candidates(self) -> None:
         """Apply the species list's candidates now (e.g. right after the first fetch at start-up)."""
-        with self._lock:
+        with self._species_lock:
             self._refresh_candidates(self._live.get())
 
     def classify(

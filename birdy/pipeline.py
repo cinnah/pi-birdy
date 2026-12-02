@@ -1,7 +1,12 @@
 """Queue between capture and classification, plus a backlog sweep and the visit tick.
 
-The worker thread classifies queued events, sweeps the backlog every `sweep_interval`, and calls
-`Visits.tick()` every `tick_interval` (also between backlog rows) so quiet visits close and alert."""
+Two threads. The `shutter` thread takes each event off the queue and, while the extra camera is on,
+gives it its first look: the bird check and, for a bird, the extra camera's frame. The `pipeline`
+thread does the slow rest in the same order (find the bird in that frame, the species model, the
+store, the visit), sweeps the backlog every `sweep_interval`, and calls `Visits.tick()` every
+`tick_interval` (also between backlog rows) so quiet visits close and alert. The split keeps the
+shutter from waiting behind the species model: every bird photo of a busy visit gets its frame
+while the photo is fresh."""
 
 from __future__ import annotations
 
@@ -17,13 +22,13 @@ from typing import TYPE_CHECKING
 import cv2
 import numpy as np
 
-from birdy.classifier import Classifier
+from birdy.classifier import Classifier, Verdict
 from birdy.dslr import (
     EXPOSURE_K_DEFAULT, DslrError, adapt_exposure_k, box_in_frame, dslr_rel, frame_brightness, pick_shutter,
     region_crop, search_tiles, species_crop,
 )
 from birdy.live import LiveConfig
-from birdy.motion import NormBox, crop_box
+from birdy.motion import CropBox, NormBox, crop_box
 from birdy.store import Capture, Store
 from birdy.visits import Visits
 
@@ -54,6 +59,16 @@ class MotionEvent:
     lux: float | None = None   # the Pi camera's light reading for this still (None = unknown)
 
 
+@dataclass(frozen=True)
+class FirstLook:
+    """What the fast stage found for a capture while the extra camera is on. Small on purpose
+    (no pixels): during a busy visit several of these wait for the species model."""
+    crop: CropBox               # the Pi photo's crop the verdict was made on
+    verdict: Verdict
+    dslr_rel: Path | None       # the extra camera's frame for this capture, relative to photos/ (None = none taken)
+    took: float = 0.0           # seconds the shot took (0 for a frame found on disk)
+
+
 class Pipeline:
     def __init__(
         self,
@@ -82,20 +97,32 @@ class Pipeline:
         # ROI are in this frame.
         self._lores_size = lores_size
         self._queue: queue.Queue[MotionEvent] = queue.Queue(maxsize=maxsize)
+        # Events past their first look (None = the extra camera was off), waiting for the slow stage.
+        self._looked: queue.Queue[tuple[MotionEvent, FirstLook | None]] = queue.Queue()
+        # Capture ids one of the two threads is working on, or that wait in `_looked`: a row stays
+        # 'pending' until the slow stage stores it, and nothing else may pick it up meanwhile.
+        self._claimed: set[int] = set()
+        self._claim_lock = threading.Lock()
         self._sweep_interval = sweep_interval
         self._tick_interval = tick_interval
         self._next_tick = time.monotonic()
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="pipeline", daemon=True)
+        self._shutter_thread = threading.Thread(target=self._run_first_looks, name="shutter", daemon=True)
 
     def start(self) -> None:
+        self._shutter_thread.start()
         self._thread.start()
 
     def stop(self, timeout: float = 5.0) -> None:
+        """Captures still waiting for the slow stage stay 'pending'; the next start's sweep
+        finishes them, with the frame the extra camera already took (`_first_look`)."""
         self._stop.set()
-        self._thread.join(timeout)
-        if self._thread.is_alive():
-            log.warning("pipeline worker did not stop within %.1fs", timeout)
+        end = time.monotonic() + timeout
+        for t in (self._shutter_thread, self._thread):
+            t.join(max(0.0, end - time.monotonic()))
+            if t.is_alive():
+                log.warning("%s worker did not stop within %.1fs", t.name, timeout)
 
     def submit(self, event: MotionEvent) -> bool:
         try:
@@ -106,21 +133,37 @@ class Pipeline:
             return False
 
     def queue_depth(self) -> int:
-        return self._queue.qsize()
+        """Captures waiting for either stage (not the ones being worked on)."""
+        return self._queue.qsize() + self._looked.qsize()
+
+    def _claim(self, capture_id: int) -> bool:
+        with self._claim_lock:
+            if capture_id in self._claimed:
+                return False
+            self._claimed.add(capture_id)
+            return True
+
+    def _release(self, capture_id: int) -> None:
+        with self._claim_lock:
+            self._claimed.discard(capture_id)
 
     def process(
         self, capture_id: int, path: Path, captured_at: datetime, motion_box: NormBox | None = None, manual: bool = False,
-        lux: float | None = None,
+        lux: float | None = None, first: FirstLook | None = None,
     ) -> None:
+        """Classify one pending capture and store the result. `first`: the first look the shutter
+        thread already took; without one, and with the extra camera on, it is taken here."""
         cfg = self._live.get()
         dslr_path, dslr_box = None, None
         try:
             # Inside the try: a bad stored box marks the row 'error' instead of retrying it forever.
-            crop = crop_box(motion_box, cfg.motion.roi, self._lores_size)
-            if self._dslr is None or not cfg.dslr.enabled:   # the switch is live
+            if first is None and self._dslr is not None and cfg.dslr.enabled:   # the switch is live
+                first = self._first_look(capture_id, path, captured_at, motion_box, cfg, manual, lux)
+            if first is None:
+                crop = crop_box(motion_box, cfg.motion.roi, self._lores_size)
                 pred = self._classifier.classify(path, crop.bbox, threshold=cfg.classifier.threshold, pad=crop.pad)
             else:
-                pred, dslr_path, dslr_box = self._classify_with_dslr(capture_id, path, captured_at, crop, cfg, manual, lux)
+                pred, dslr_path, dslr_box = self._name_bird(capture_id, path, first, cfg)
         except Exception:
             log.exception("classification failed for %s", path)
             self._fail(capture_id, path)
@@ -167,37 +210,55 @@ class Pipeline:
         except (OSError, ValueError):
             log.exception("could not remove the extra-camera frame of %s", path)
 
-    def _classify_with_dslr(
-        self, capture_id: int, path: Path, captured_at: datetime, crop, cfg, manual: bool = False, lux: float | None = None
-    ):
-        """Verdict on the Pi crop; for a fresh bird, one DSLR frame; the species from that frame
-        when the detector finds the bird in it, else from the Pi crop. A photo taken by hand
-        (`manual`) fires the DSLR whatever the verdict; its frame is the capture's main photo even with no
-        bird in it (`process` stores `dslr_main`).
+    def _first_look(
+        self, capture_id: int, path: Path, captured_at: datetime, motion_box: NormBox | None, cfg,
+        manual: bool = False, lux: float | None = None,
+    ) -> FirstLook:
+        """The fast stage: the verdict on the Pi crop and, for a fresh bird, one frame from the
+        extra camera. A photo taken by hand (`manual`) fires it whatever the verdict; that frame is
+        the capture's main photo even with no bird in it (`process` stores `dslr_main`).
+        A photo too old for a shot uses the frame already on disk, if any: one taken before a
+        restart, when the service stopped between the shot and the name."""
+        clf = self._classifier
+        crop = crop_box(motion_box, cfg.motion.roi, self._lores_size)
+        v = clf.verdict(clf.load_crop(path, crop.bbox, crop.pad), cfg.classifier.threshold)
+        if not (v.is_bird or manual):
+            return FirstLook(crop, v, None)
+        rel = dslr_rel(path.relative_to(self._store.photos_dir))
+        age = (datetime.now(timezone.utc) - captured_at).total_seconds()
+        if age <= FRESH_SECONDS:
+            took = self._dslr_shot(capture_id, rel, cfg, lux)
+            if took is not None:              # the number to watch: a bird leaves within seconds
+                log.info("capture %d: extra camera fired %.1f s after the photo", capture_id, age)
+            return FirstLook(crop, v, rel if took is not None else None, took or 0.0)
+        return FirstLook(crop, v, rel if (self._store.photos_dir / rel).is_file() else None)
+
+    def _name_bird(self, capture_id: int, path: Path, first: FirstLook, cfg):
+        """The slow stage after a first look: the species from the extra camera's frame when the
+        detector finds the bird in it, else from the Pi crop.
         Returns (prediction, DSLR path relative to photos/ or None, bird box in the DSLR frame or None)."""
         clf = self._classifier
-        crop_rgb = clf.load_crop(path, crop.bbox, crop.pad)
-        v = clf.verdict(crop_rgb, cfg.classifier.threshold)
-        if not (v.is_bird or manual):
-            return clf.prediction(v, [], None), None, None
-        rel, frame, box = None, None, None
-        if (datetime.now(timezone.utc) - captured_at).total_seconds() <= FRESH_SECONDS:
-            rel = dslr_rel(path.relative_to(self._store.photos_dir))
-            frame, took = self._dslr_frame(capture_id, rel, cfg, lux)
+        v, rel = first.verdict, first.dslr_rel
         if not v.is_bird:
-            if frame is not None:
-                log.info("capture %d: extra camera %.2f s (by hand, not a bird)", capture_id, took)
-            return clf.prediction(v, [], None), (str(rel) if frame is not None else None), None
-        species_rgb = crop_rgb
-        if frame is not None:
+            if rel is not None:
+                log.info("capture %d: extra camera %.2f s (by hand, not a bird)", capture_id, first.took)
+            return clf.prediction(v, [], None), (str(rel) if rel is not None else None), None
+        species_rgb, box = None, None
+        frame = self._read_frame(capture_id, rel) if rel is not None else None
+        if frame is None:
+            rel = None
+        else:
             score, box = self._find_bird(frame, cfg.dslr.region, cfg.detector.threshold)
             if box is not None:
                 species_rgb = species_crop(frame, box)
-                log.info("capture %d: extra camera %.2f s, bird %.2f", capture_id, took, score)
+                log.info("capture %d: extra camera %.2f s, bird %.2f", capture_id, first.took, score)
             else:
-                log.info("capture %d: extra camera %.2f s, no bird in frame", capture_id, took)
+                log.info("capture %d: extra camera %.2f s, no bird in frame", capture_id, first.took)
+            del frame                         # ~45 MB for a 15 MP frame; the crop is a copy
+        if species_rgb is None:
+            species_rgb = clf.load_crop(path, first.crop.bbox, first.crop.pad)
         top, emb = clf.name(species_rgb)
-        return clf.prediction(v, top, emb), (str(rel) if frame is not None else None), box
+        return clf.prediction(v, top, emb), (str(rel) if rel is not None else None), box
 
     def _find_bird(self, frame: np.ndarray, region, threshold: float):
         """The bird in the DSLR frame: (score, box in fractions of the frame), or (0, None).
@@ -222,8 +283,8 @@ class Pipeline:
         except ValueError:
             return EXPOSURE_K_DEFAULT
 
-    def _dslr_frame(self, capture_id: int, rel: Path, cfg=None, lux: float | None = None) -> tuple[np.ndarray | None, float]:
-        """Fire the DSLR; the decoded RGB frame and the seconds taken, or (None, 0) when it failed.
+    def _dslr_shot(self, capture_id: int, rel: Path, cfg=None, lux: float | None = None) -> float | None:
+        """Fire the DSLR into photos/`rel`; the seconds taken, or None when it failed (no file is left).
         With `dslr.auto_shutter` and a light reading, the shutter speed is picked first and the
         frame's brightness then corrects the exposure constant for the next shot."""
         dest = self._store.photos_dir / rel
@@ -235,14 +296,16 @@ class Pipeline:
         try:
             took = self._dslr.capture(dest, shutter) if shutter else self._dslr.capture(dest)
         except DslrError:
-            return None, 0.0                  # Dslr logged it (once per distinct error)
-        bgr = cv2.imread(str(dest))
-        if bgr is None:
+            return None                       # Dslr logged it (once per distinct error)
+        # A quarter-size decode: enough to know the file is a picture and how bright it is, and
+        # several times quicker than the full 15 MP - the next bird's shot waits on this thread.
+        small = cv2.imread(str(dest), cv2.IMREAD_REDUCED_COLOR_4)
+        if small is None:
             dest.unlink(missing_ok=True)
             log.warning("capture %d: the extra-camera frame could not be decoded; using the Pi photo", capture_id)
-            return None, 0.0
+            return None
         if shutter is not None:
-            brightness = frame_brightness(bgr, cfg.dslr.region)
+            brightness = frame_brightness(small, cfg.dslr.region)
             new_k = adapt_exposure_k(k, brightness, shutter)
             log.info("capture %d: extra camera at %s for %.0f lux, brightness %.0f (k %.2f -> %.2f)",
                      capture_id, shutter, lux, brightness, k, new_k)
@@ -251,22 +314,37 @@ class Pipeline:
                     self._store.set_meta("dslr_exposure_k", f"{new_k:.4f}")
                 except Exception:
                     log.exception("could not store the exposure constant")
-        return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), took
+        return took
+
+    def _read_frame(self, capture_id: int, rel: Path) -> np.ndarray | None:
+        """The extra camera's frame in full, RGB; an unreadable file is removed and None returned."""
+        dest = self._store.photos_dir / rel
+        bgr = cv2.imread(str(dest))
+        if bgr is None:
+            dest.unlink(missing_ok=True)
+            log.warning("capture %d: the extra-camera frame could not be decoded; using the Pi photo", capture_id)
+            return None
+        return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
 
     def sweep(self) -> None:
         for c in self._store.pending():
             if self._stop.is_set():
                 break
-            current = self._store.get(c.id)
-            if current is None or current.status != "pending":
+            if not self._claim(c.id):         # past its first look, waiting for this thread: not the sweep's
                 continue
-            self.process(c.id, self._store.photos_dir / c.path, c.captured_at, current.motion_box)
+            try:
+                current = self._store.get(c.id)
+                if current is None or current.status != "pending":
+                    continue
+                self.process(c.id, self._store.photos_dir / c.path, c.captured_at, current.motion_box)
+            finally:
+                self._release(c.id)
         # Rows classified before species recognition or the detector existed: re-run the
         # classifier so they get a species and a second look at bird/not-bird. Bounded per
         # sweep to keep the Pi responsive, and yields to live events.
         processed = with_species = promoted = renamed = 0
         for c in self._store.classification_backlog(limit=BACKLOG_PER_SWEEP):
-            if self._stop.is_set() or self._queue.qsize():
+            if self._stop.is_set() or self.queue_depth():
                 break
             got_species, was_promoted, was_renamed = self._backfill(c)
             self._maybe_tick()          # a long sweep must not hold back visit closes and alerts
@@ -284,7 +362,7 @@ class Pipeline:
         # resolve them now. No model runs; bounded and yields to live events like the backfill.
         resolved = 0
         for c in self._store.unresolved_done(limit=BACKLOG_PER_SWEEP):
-            if self._stop.is_set() or self._queue.qsize():
+            if self._stop.is_set() or self.queue_depth():
                 break
             try:
                 # live=True: these rows came from the live path; the LATE rule keeps old ones from alerting.
@@ -371,22 +449,57 @@ class Pipeline:
         top, emb = clf.name(img)
         return clf.prediction(v, top, emb)
 
-    def _run(self) -> None:
-        next_sweep = time.monotonic()  # sweep backlog left pending by a restart on the first tick
+    def _run_first_looks(self) -> None:
+        """The shutter thread: every queued event gets its first look (nothing to do while the
+        extra camera is off) and moves on to the slow stage, in order."""
         while not self._stop.is_set():
             try:
                 ev = self._queue.get(timeout=0.5)
             except queue.Empty:
+                continue
+            if not self._claim(ev.capture_id):
+                log.debug("capture %d is being swept; skipping", ev.capture_id)
+                continue
+            first = None
+            try:
+                cfg = self._live.get()
+                if self._dslr is not None and cfg.dslr.enabled:
+                    current = self._store.get(ev.capture_id)
+                    if current is not None and current.status == "pending":
+                        first = self._first_look(
+                            ev.capture_id, ev.path, ev.captured_at, current.motion_box, cfg, ev.manual, ev.lux
+                        )
+            except Exception:
+                # The slow stage takes it from the start (and marks the row 'error' if it fails there too).
+                log.exception("first look at capture %d failed", ev.capture_id)
+            self._looked.put((ev, first))
+
+    def _finish(self, ev: MotionEvent, first: FirstLook | None) -> None:
+        """The slow stage for one event from the shutter thread."""
+        try:
+            current = self._store.get(ev.capture_id)
+            if current is None or current.status != "pending":
+                log.debug("capture %d no longer pending; skipping", ev.capture_id)
+                if current is None and first is not None and first.dslr_rel is not None:
+                    self._drop_dslr_frame(ev.path)    # deleted while it waited: no row will point at its frame
+            else:
+                self.process(
+                    ev.capture_id, ev.path, ev.captured_at, current.motion_box, manual=ev.manual, lux=ev.lux, first=first
+                )
+        except Exception:
+            log.exception("processing capture %d failed", ev.capture_id)
+        finally:
+            self._release(ev.capture_id)
+
+    def _run(self) -> None:
+        next_sweep = time.monotonic()  # sweep backlog left pending by a restart on the first tick
+        while not self._stop.is_set():
+            try:
+                ev, first = self._looked.get(timeout=0.5)
+            except queue.Empty:
                 ev = None
             if ev is not None:
-                try:
-                    current = self._store.get(ev.capture_id)
-                    if current is None or current.status != "pending":
-                        log.debug("capture %d no longer pending; skipping", ev.capture_id)
-                    else:
-                        self.process(ev.capture_id, ev.path, ev.captured_at, current.motion_box, manual=ev.manual, lux=ev.lux)
-                except Exception:
-                    log.exception("processing capture %d failed", ev.capture_id)
+                self._finish(ev, first)
             if time.monotonic() >= next_sweep:
                 try:
                     self.sweep()

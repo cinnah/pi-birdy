@@ -1,5 +1,6 @@
 import dataclasses
 import logging
+import threading
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -10,7 +11,7 @@ import pytest
 
 from birdy.classifier import Prediction, Verdict
 from birdy.detector import Detection
-from birdy.dslr import DslrError
+from birdy.dslr import DslrError, dslr_rel
 from birdy.motion import BBox, roi_bbox
 from birdy.pipeline import MotionEvent, Pipeline
 from birdy.publish import Publisher
@@ -1155,3 +1156,96 @@ def test_the_worker_passes_the_light_reading(store, live):
         assert dslr.shutters == ["1/500"]
     finally:
         p.stop()
+
+
+class HeldNames(StagedClassifier):
+    """The species model stays busy until `go` is set (5 s at most, so a failing test still ends)."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.go = threading.Event()
+        self.verdicts = 0
+
+    def verdict(self, img, threshold=None):
+        self.verdicts += 1
+        return super().verdict(img, threshold)
+
+    def name(self, img):
+        self.go.wait(5)
+        return super().name(img)
+
+
+def two_birds_one_being_named(store, live):
+    """A started pipeline with two fresh birds: both frames are taken, the species model is still on the first."""
+    dslr_on(live)
+    clf, dslr = HeldNames(), FakeDslr()
+    p = Pipeline(store, clf, live, dslr=dslr)
+    now = fresh()
+    a, b = add_at(store, now - timedelta(seconds=1)), add_at(store, now)
+    p.start()
+    p.submit(a)
+    p.submit(b)
+    return p, clf, dslr, a, b
+
+
+def eos_file(store, ev):
+    return store.photos_dir / dslr_rel(ev.path.relative_to(store.photos_dir))
+
+
+def test_the_extra_camera_fires_for_the_next_bird_while_the_species_model_is_busy(store, live):
+    """2026-12-02, visit 127: six photos 4 s apart, each 8-10 s to name; only the first two got a frame."""
+    p, clf, dslr, a, b = two_birds_one_being_named(store, live)
+    try:
+        assert wait_until(lambda: len(dslr.shots) == 2), "the second shot waited for the first photo's name"
+        assert clf.named == [] and store.get(b.capture_id).status == "pending"
+        assert wait_until(lambda: p.queue_depth() == 1)      # the second photo, waiting for its name
+        clf.go.set()
+        assert wait_until(lambda: store.get(b.capture_id).is_bird is not None)
+        for ev in (a, b):
+            c = store.get(ev.capture_id)
+            assert c.status == "done" and c.photo == c.dslr_path and c.dslr_box is not None
+    finally:
+        clf.go.set()
+        p.stop()
+
+
+def test_the_sweep_leaves_a_capture_alone_that_waits_for_its_name(store, live):
+    p, clf, dslr, a, b = two_birds_one_being_named(store, live)
+    try:
+        assert wait_until(lambda: len(dslr.shots) == 2)
+        p.sweep()                 # b is still 'pending' in the DB, but its frame is taken
+        assert clf.verdicts == 2 and len(dslr.shots) == 2
+    finally:
+        clf.go.set()
+        p.stop()
+
+
+def test_the_frame_of_a_capture_deleted_while_it_waited_is_removed(store, live):
+    p, clf, dslr, a, b = two_birds_one_being_named(store, live)
+    try:
+        assert wait_until(lambda: p.queue_depth() == 1 and eos_file(store, b).exists())
+        store.delete_capture(b.capture_id)
+        clf.go.set()
+        assert wait_until(lambda: p.queue_depth() == 0)
+    finally:
+        clf.go.set()
+        p.stop()
+    assert not eos_file(store, b).exists() and store.get(a.capture_id).status == "done"
+
+
+def test_a_frame_taken_before_a_restart_is_used_for_its_capture(store, live):
+    """Stopped between the shot and the name: the row is still pending and too old for a new shot."""
+    dslr_on(live)
+    clf, dslr = StagedClassifier(), FakeDslr()
+    ev = add_at(store, fresh() - timedelta(minutes=5))
+    cv2.imwrite(str(eos_file(store, ev)), np.zeros((800, 1200, 3), np.uint8))
+    Pipeline(store, clf, live, dslr=dslr).process(ev.capture_id, ev.path, ev.captured_at)
+    c = store.get(ev.capture_id)
+    assert dslr.shots == [] and c.photo == c.dslr_path and c.dslr_box is not None
+    assert clf.named == [(480, 480)]          # named from the frame, not the Pi crop
+
+
+def test_the_log_says_how_long_after_the_photo_the_extra_camera_fired(store, live, caplog):
+    with caplog.at_level(logging.INFO, logger="birdy.pipeline"):
+        c = run_one(store, live, StagedClassifier(), FakeDslr(), fresh() - timedelta(seconds=3))
+    assert f"capture {c.id}: extra camera fired 3." in caplog.text and "s after the photo" in caplog.text

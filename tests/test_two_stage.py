@@ -331,3 +331,31 @@ def test_load_crop_returns_rgb(live, tmp_path):
     cv2.imwrite(str(p), bgr)
     rgb = two_stage(live, 0.9, 0.8).load_crop(p, None)
     assert rgb.shape == (60, 80, 3) and rgb[30, 40, 2] > 200 and rgb[30, 40, 0] < 50
+
+
+def test_the_bird_check_does_not_wait_for_a_species_run(live):
+    """The extra camera's shutter waits on `verdict`; a 3.5 s species run must not hold it."""
+    import threading
+
+    class HeldSpecies(FakeSpecies):
+        started, go = threading.Event(), threading.Event()
+
+        def top(self, img, k=5, skip_background=True):
+            self.started.set()
+            self.go.wait(5)
+            return super().top(img, k, skip_background)
+
+    species = HeldSpecies(0.8)
+    clf = TwoStageClassifier(FakeGate(0.9), species, live, lores_size=(320, 240), detector=FakeDetector(0.5))
+    naming = threading.Thread(target=clf.name, args=(IMG,))
+    naming.start()
+    assert species.started.wait(2)
+    done = threading.Event()
+    checking = threading.Thread(target=lambda: (clf.verdict(IMG), clf.locate(IMG), done.set()))
+    checking.start()
+    try:
+        assert done.wait(1), "verdict/locate waited for the species model"
+    finally:
+        species.go.set()
+        naming.join(5)
+        checking.join(5)

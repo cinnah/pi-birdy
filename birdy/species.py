@@ -114,9 +114,9 @@ def score_candidates(bank: Bank, cand_rows: np.ndarray, emb: np.ndarray,
 
 
 class BioClipSpecies:
-    """Zero-shot species over the current candidate ids. Not thread-safe; called under
-    `TwoStageClassifier._lock`. ~3.5 s per image on a Pi 4 (int8 ViT-L/14).
-    `set_candidates` and `top` are both called under `TwoStageClassifier._lock`."""
+    """Zero-shot species over the current candidate ids. Not thread-safe; `set_candidates` and
+    `top` are both called under `TwoStageClassifier._species_lock`. ~3.5 s per image on a Pi 4
+    (int8 ViT-L/14)."""
 
     def __init__(self, model_path: Path, bank_path: Path, threads: int = 3, check_model: bool = True) -> None:
         import onnxruntime as ort
