@@ -289,7 +289,7 @@ def test_settings_page_shows_current_values(client, config):
     assert 'name="min_area"' in r.text and 'value="150"' in r.text
     assert json.dumps([list(p) for p in config.motion.roi]) in r.text
     assert "edit birdy.toml" in r.text  # read-only block
-    assert str(config.camera.main_size[0]) in r.text
+    assert "<dt>camera</dt><dd>not found</dd>" in r.text   # no camera answered in this process
 
 
 def test_settings_post_saves_applies_and_redirects(client, config_path, live):
@@ -1485,3 +1485,54 @@ def test_settings_page_saves_the_shots_per_visit_limit(client, live):
     r = post_settings(client, dslr_shots_per_visit="2")
     assert r.status_code in (200, 303) and live.get().dslr.shots_per_visit == 2
     assert post_settings(client, dslr_shots_per_visit="51").status_code == 422
+
+
+def test_refocus_asks_the_capture_loop(client, state):
+    r = client.post("/camera/refocus", data={"next": "/settings"}, follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"] == "/settings"
+    assert state.take_refocus_request() is True
+    r = client.post("/camera/refocus", data={"next": "//evil"}, follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"] == "/"
+
+
+def test_refocus_refused_while_camera_is_off(client, state):
+    state.update(state="daylight_paused")
+    assert client.post("/camera/refocus", data={"next": "/settings"}).status_code == 409
+    assert state.take_refocus_request() is False
+
+
+def test_refocus_button_only_with_a_focus_motor(client, state):
+    for focus in (None, "fixed"):
+        state.update(camera_focus=focus)
+        page = client.get("/settings").text
+        assert 'form="refocus"' not in page and "Press <b>Refocus</b>" not in page
+    state.update(camera_focus="ok")
+    page = client.get("/settings").text
+    assert 'form="refocus"' in page and "focus: ok" in page and "Press <b>Refocus</b>" in page
+    assert "Focus failed" not in page
+    state.update(camera_focus="failed")
+    page = client.get("/settings").text
+    assert 'form="refocus"' in page and "Focus failed. Press Refocus." in page
+
+
+def test_settings_asks_to_redraw_the_watch_area_after_a_camera_change(client, live):
+    assert "Draw the watch area again" not in client.get("/settings").text
+    cfg = live.get()
+    live.replace(dataclasses.replace(cfg, motion=dataclasses.replace(cfg.motion, roi_reset=True)))
+    assert "The camera changed. Draw the watch area again." in client.get("/settings").text
+
+
+def test_system_part_names_the_camera(client, state, live):
+    page = client.get("/settings").text
+    assert re.search(r"<dt>camera</dt><dd>not found</dd>", page)
+    assert "camera.main_size" not in page and "camera.lores_size" not in page
+    cfg = live.get()
+    live.replace(dataclasses.replace(cfg, camera=dataclasses.replace(cfg.camera, main_size=(4608, 2592), lores_size=(320, 180))))
+    state.update(camera_model="Camera Module 3", camera_size=(4608, 2592))
+    assert "Camera Module 3 · 4608×2592 · analysis 320×180" in client.get("/settings").text
+
+
+def test_status_has_the_camera(client, state):
+    state.update(camera_model="Camera Module 3", camera_size=(4608, 2592), camera_focus="ok")
+    cam = client.get("/status").json()["camera"]
+    assert cam == {"model": "Camera Module 3", "size": [4608, 2592], "focus": "ok"}

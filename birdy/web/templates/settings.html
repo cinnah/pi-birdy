@@ -294,6 +294,7 @@
 <form method="post" action="/settings/publish-key" id="publish-key"></form>
 <form method="post" action="/settings/publish-check" id="publish-check"></form>
 <form method="post" action="/settings/dslr-frame" id="dslr-frame"></form>
+<form method="post" action="/camera/refocus" id="refocus"><input type="hidden" name="next" value="/settings"></form>
 <div class="cambar">{% with camera_next = '/settings' %}{% include "_camera.html" %}{% endwith %}
 </div>
 {% if error_message or test_result %}
@@ -346,6 +347,9 @@
       <h2 id="camera-h">Camera</h2>
       <p>The Pi camera at the window: when it takes a photo, what counts as a bird, and what it keeps.</p>
     </header>
+    {% if roi_reset %}
+    <div class="msg bad" role="status" style="margin: 14px 0 0">The camera changed. Draw the watch area again.</div>
+    {% endif %}
     {% call howto() %}
       <ol>
         <li><span>Point the camera at the feeder and look at the live picture on this page.</span></li>
@@ -353,8 +357,16 @@
         <li><span>Do the <b>walk test</b>: wave a hand at the feeder. The bar should pass the <b>trig</b> mark, and stay well below it when nothing moves. Drag the mark until both are true.</span></li>
         <li><span>Under <b>Place</b>, give the feeder a name and its location, so birdy sleeps at night and knows which birds live near you.</span></li>
         <li><span>Press <b>Save</b>. The other settings can stay as they are until the photos show a reason to change them.</span></li>
+        {% if has_focus %}<li><span>Press <b>Refocus</b>: the camera focuses on the watch area. Check that the feeder is sharp in the live picture. Press it again after moving the camera or the feeder.</span></li>{% endif %}
       </ol>
     {% endcall %}
+    {% if has_focus %}
+    {% if focus_failed %}<div class="msg bad" role="status" style="margin: 14px 0 0">Focus failed. Press Refocus.</div>{% endif %}
+    <div class="action">
+      <button class="btn" type="submit" form="refocus" {{ '' if status.state == 'capturing' else 'disabled' }}>Refocus</button>
+      <p class="hint">{{ 'focus: failed' if focus_failed else 'focus: ok' }} · {{ 'Focuses the camera on the watch area. Unsaved changes on this page are lost.' if status.state == 'capturing' else 'The camera is off: turn it on to refocus.' }}</p>
+    </div>
+    {% endif %}
     <section class="group">
       <header><h3 class="head">Motion</h3><p>What counts as movement</p></header>
       {{ num("pixel_threshold", "motion.pixel_threshold", "Pixel change needed",
@@ -596,6 +608,7 @@
       <p>Read once at startup. To change these, edit birdy.toml on the Pi and restart.</p>
     </header>
     <dl class="sys">
+    <div><dt>camera</dt><dd>{{ camera_line }}</dd></div>
     {% for k, val in readonly.items() %}<div><dt>{{ k }}</dt><dd>{{ val }}</dd></div>{% endfor %}
     </dl>
   </section>

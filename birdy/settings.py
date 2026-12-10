@@ -6,6 +6,7 @@ import json
 import dataclasses
 import os
 import shutil
+import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -183,6 +184,16 @@ def apply_patch(data: dict, patch: SettingsPatch) -> dict:
     return data
 
 
+def _stored_roi(path: Path) -> list | None:
+    """The motion.roi in the file on disk now, as written there; None when it cannot be read."""
+    try:
+        with open(path, "rb") as f:
+            roi = tomllib.load(f).get("motion", {}).get("roi")
+    except (OSError, tomllib.TOMLDecodeError):
+        return None
+    return roi if isinstance(roi, list) else None
+
+
 def save_settings(path: Path, current: Config, patch: SettingsPatch) -> Config:
     """Validate `current` + `patch`, write `path` atomically, return the new Config.
 
@@ -197,6 +208,12 @@ def save_settings(path: Path, current: Config, patch: SettingsPatch) -> Config:
     # Resolve so a symlinked birdy.toml has its target rewritten, not the link replaced.
     path = Path(path).resolve()
     data = apply_patch(config_to_dict(current), patch)
+    if current.motion.roi_reset and tuple(map(tuple, patch.roi)) == tuple(current.motion.roi):
+        # After a camera change the running watch area is the whole-frame fallback; the file still
+        # holds the polygon drawn for the other camera. Unless a new one was drawn, keep that one.
+        stored = _stored_roi(path)
+        if stored is not None:
+            data["motion"]["roi"] = stored
     tmp = path.with_suffix(path.suffix + ".tmp")
     try:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)  # holds the bot token

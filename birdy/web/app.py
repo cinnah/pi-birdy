@@ -338,6 +338,12 @@ def create_app(
         age = (datetime.now(timezone.utc) - cur.fetched_at).days
         return f"{len(cur.species)} species within {cur.radius_km} km (fetched {age} days ago)"
 
+    def camera_line(cfg) -> str:
+        if state.camera_model is None:
+            return "not found"
+        (mw, mh), (lw, lh) = cfg.camera.main_size, cfg.camera.lores_size
+        return f"{state.camera_model} · {mw}×{mh} · analysis {lw}×{lh}"
+
     def settings_context(
         form: dict | None = None,
         error: tuple[str | None, str] | None = None,
@@ -399,9 +405,14 @@ def create_app(
             "saved_roi_json": json.dumps([list(p) for p in cfg.motion.roi]),
             "lores_w": cfg.camera.lores_size[0],
             "lores_h": cfg.camera.lores_size[1],
+            # the camera found at start, the photo size and the frame motion is looked for in
+            "camera_line": camera_line(cfg),
+            # Refocus only for a camera with a focus motor ("fixed" = none, None = not known yet)
+            "has_focus": state.camera_focus in ("ok", "failed"),
+            "focus_failed": state.camera_focus == "failed",
+            # the stored watch area did not fit this camera's frame: the whole frame is watched
+            "roi_reset": cfg.motion.roi_reset,
             "readonly": {
-                "camera.main_size": list(cfg.camera.main_size),
-                "camera.lores_size": list(cfg.camera.lores_size),
                 "camera.jpeg_quality": cfg.camera.jpeg_quality,
                 "web.host": cfg.web.host,
                 "web.port": cfg.web.port,
@@ -594,6 +605,17 @@ def create_app(
         if state.state != "capturing":
             raise HTTPException(status_code=409, detail="the camera is off; turn it on first")
         state.request_capture()
+        return RedirectResponse(nxt, status_code=303)
+
+    @app.post("/camera/refocus")
+    async def camera_refocus(request: Request):
+        """Refocus: the capture loop runs one autofocus cycle on the watch area on its next frame.
+        409 while the camera is off."""
+        form = await request.form()
+        nxt = _next(form, settings=True)
+        if state.state != "capturing":
+            raise HTTPException(status_code=409, detail="the camera is off; turn it on first")
+        state.request_refocus()
         return RedirectResponse(nxt, status_code=303)
 
     @app.post("/captures/{capture_id}/publish")

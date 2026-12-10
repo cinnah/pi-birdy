@@ -528,3 +528,41 @@ def test_dslr_shots_per_visit_parses_and_saves(config_path, config):
     assert patch.dslr_shots_per_visit == 3
     new = save_settings(config_path, config, patch)
     assert new.dslr.shots_per_visit == 3 and load_config(config_path).dslr.shots_per_visit == 3
+
+
+def _camera_changed(tmp_path, monkeypatch):
+    """A birdy.toml drawn for a v2 (320x240) loaded with a Camera 3 attached (320x180)."""
+    from birdy import config as config_mod
+
+    monkeypatch.setattr(config_mod, "_sensor", None)
+    monkeypatch.setattr(config_mod, "_warned", set())
+    config_mod.set_sensor((4608, 2592))
+    path = tmp_path / "birdy.toml"
+    path.write_text('[site]\nname = "t"\n[motion]\nroi = [[40, 60], [280, 60], [280, 220], [40, 220]]\n')
+    cfg = load_config(path)
+    assert cfg.motion.roi_reset and cfg.camera.lores_size == (320, 180)
+    return path, cfg
+
+
+def test_save_after_a_camera_change_keeps_the_old_watch_area_in_the_file(tmp_path, monkeypatch):
+    import tomllib
+
+    path, cfg = _camera_changed(tmp_path, monkeypatch)
+    new = save_settings(path, cfg, default_patch(cfg, min_area=777))   # the whole-frame fallback, untouched
+    assert tomllib.loads(path.read_text())["motion"]["roi"] == [[40, 60], [280, 60], [280, 220], [40, 220]]
+    assert new.motion.min_area == 777
+    assert new.motion.roi_reset is True and new.motion.roi == cfg.motion.roi
+
+
+def test_save_after_a_camera_change_writes_a_redrawn_watch_area(tmp_path, monkeypatch):
+    import tomllib
+
+    path, cfg = _camera_changed(tmp_path, monkeypatch)
+    drawn = ((10, 10), (300, 10), (300, 170), (10, 170))
+    new = save_settings(path, cfg, default_patch(cfg, roi=drawn))
+    assert tomllib.loads(path.read_text())["motion"]["roi"] == [list(p) for p in drawn]
+    assert new.motion.roi_reset is False and new.motion.roi == drawn
+    before = path.read_bytes()
+    with pytest.raises(ConfigError, match=r"motion.roi point \[300, 200\]"):
+        save_settings(path, new, default_patch(new, roi=((0, 0), (300, 200), (0, 100))))
+    assert path.read_bytes() == before
