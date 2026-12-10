@@ -134,3 +134,21 @@ def test_scripts_parse():
     for name in ["first-boot.sh", "prepare-card.sh", "install.sh"]:
         r = subprocess.run(["bash", "-n", str(REPO / "deploy" / name)], capture_output=True, text=True)
         assert r.returncode == 0, r.stderr
+
+
+def test_second_wifi_and_radio_unblock(tmp_path):
+    b = boot(tmp_path)
+    r = run(b, **{"also-wifi-ssid": "Home Net", "also-wifi-key": "home-key-123"})
+    assert r.returncode == 0, r.stderr
+    net = (b / "network-config").read_text()
+    assert net.endswith('        "Home Net":\n          password: "home-key-123"\n')
+    assert f'        "{SSID}":\n' in net   # the feeder's own Wi-Fi is still there
+    user_data = (b / "user-data").read_text()
+    assert "  - raspi-config nonint do_wifi_country BE || true" in user_data
+    assert "  - rfkill unblock wifi || true\n" in user_data
+
+
+def test_second_wifi_needs_a_valid_key(tmp_path):
+    b = boot(tmp_path)
+    r = run(b, **{"also-wifi-ssid": "Home Net", "also-wifi-key": "short"})
+    assert r.returncode != 0 and not (b / "user-data").exists()

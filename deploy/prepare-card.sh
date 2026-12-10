@@ -12,7 +12,7 @@ set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 
 BOOT=/Volumes/bootfs NAME= PLACE= SITE= LAT= LON= SSID= WIFI_KEY= COUNTRY=BE TZONE=Europe/Brussels
-PI_USER= PASSWORD= GALLERY=91.98.229.209 REPO=https://github.com/cinnah/pi-birdy.git BRANCH=master
+PI_USER= PASSWORD= SSID2= WIFI_KEY2= GALLERY=91.98.229.209 REPO=https://github.com/cinnah/pi-birdy.git BRANCH=master
 
 die() { echo "prepare-card: $*" >&2; exit 1; }
 
@@ -22,6 +22,7 @@ while [ $# -gt 0 ]; do
     --boot) BOOT=$2 ;; --name) NAME=$2 ;; --place) PLACE=$2 ;; --site-id) SITE=$2 ;;
     --lat) LAT=$2 ;; --lon) LON=$2 ;; --wifi-ssid) SSID=$2 ;; --wifi-key) WIFI_KEY=$2 ;;
     --country) COUNTRY=$2 ;; --timezone) TZONE=$2 ;; --user) PI_USER=$2 ;; --password) PASSWORD=$2 ;;
+    --also-wifi-ssid) SSID2=$2 ;; --also-wifi-key) WIFI_KEY2=$2 ;;
     --gallery-host) GALLERY=$2 ;; --repo) REPO=$2 ;; --branch) BRANCH=$2 ;;
     *) die "unknown option $1" ;;
   esac
@@ -48,11 +49,13 @@ ask LON lon "Longitude (e.g. 3.72)"
 ask SSID wifi-ssid "Wi-Fi name"
 ask WIFI_KEY wifi-key "Wi-Fi key" secret
 ask PI_USER user "Pi user name (e.g. otman)"
+# A second Wi-Fi the Pi may also join: yours, to boot the card once at home before posting it.
+[ -z "$SSID2" ] || ask WIFI_KEY2 also-wifi-key "Key of the second Wi-Fi ($SSID2)" secret
 [ -n "$PASSWORD" ] || PASSWORD=$(openssl rand -base64 9)
 COUNTRY=$(echo "$COUNTRY" | tr 'a-z' 'A-Z')
 
 # Everything is checked before anything is written.
-for v in "$NAME" "$PLACE" "$SSID" "$WIFI_KEY" "$PASSWORD" "$REPO" "$BRANCH" "$GALLERY" "$TZONE"; do
+for v in "$NAME" "$PLACE" "$SSID" "$WIFI_KEY" "$SSID2" "$WIFI_KEY2" "$PASSWORD" "$REPO" "$BRANCH" "$GALLERY" "$TZONE"; do
   case $v in *[[:cntrl:]]*) die "values may not contain control characters or line breaks" ;; esac
 done
 re_site='^[a-z0-9-]{1,32}$'; re_num='^-?[0-9]+(\.[0-9]+)?$'; re_user='^[a-z_][a-z0-9_-]{0,31}$'
@@ -67,6 +70,8 @@ re_cc='^[A-Z][A-Z]$'; re_tz='^[A-Za-z0-9_+/-]+$'; re_host='^[A-Za-z0-9.-]+$'; re
 [ -n "$NAME" ] && [ -n "$SSID" ] && [ -n "$PASSWORD" ] || die "feeder name, Wi-Fi name and password may not be empty"
 [ ${#WIFI_KEY} -ge 8 ] && [ ${#WIFI_KEY} -le 63 ] || [[ $WIFI_KEY =~ $re_hex ]] ||
   die "a Wi-Fi (WPA) key is 8 to 63 characters, or 64 hex digits"
+[ -z "$SSID2" ] || { [ ${#WIFI_KEY2} -ge 8 ] && [ ${#WIFI_KEY2} -le 63 ]; } || [[ $WIFI_KEY2 =~ $re_hex ]] ||
+  die "the second Wi-Fi key is 8 to 63 characters, or 64 hex digits"
 
 # Double-quoted YAML, TOML and JSON strings all take \ and " escaped the same way.
 q() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
@@ -108,6 +113,8 @@ write_files:
       [Install]
       WantedBy=multi-user.target
 runcmd:
+  - raspi-config nonint do_wifi_country $COUNTRY || true   # Raspberry Pi OS keeps the Wi-Fi radio blocked until a country is set
+  - rfkill unblock wifi || true
   - systemctl daemon-reload
   - systemctl enable birdy-first-boot.service
   - systemctl start --no-block birdy-first-boot.service
@@ -129,6 +136,9 @@ network:
         "$(q "$SSID")":
           password: "$(q "$WIFI_KEY")"
 EOF
+if [ -n "$SSID2" ]; then
+  printf '        "%s":\n          password: "%s"\n' "$(q "$SSID2")" "$(q "$WIFI_KEY2")" >>"$BOOT/network-config"
+fi
 
 [ -f "$BOOT/meta-data" ] || echo "instance-id: birdy-$SITE" >"$BOOT/meta-data"
 

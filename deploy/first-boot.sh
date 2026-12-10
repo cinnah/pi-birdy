@@ -47,6 +47,8 @@ cd ~/pi-birdy && deploy/install.sh
 # Done: no secrets stay on the partition any computer can read. The block-style
 # "password:" lines keep their indentation, so both files stay valid YAML.
 sudo rm -f "$B/birdy.toml" "$B/birdy_publish" "$B/birdy_publish.pub"
-sudo sed -i 's/^\( *\)password: .*/\1password: "removed"/' /boot/firmware/network-config /boot/firmware/user-data
+# network-config keeps the Wi-Fi key: if the system reads that file again at a later boot, a blanked
+# key would take the feeder off the network for good, and it is the household's own key on their own card.
+sudo sed -i 's/^\( *\)password: .*/\1password: "removed"/' /boot/firmware/user-data
 touch ~/.birdy-installed
 echo "=== birdy installed $(date -Is) ==="
