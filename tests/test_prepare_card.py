@@ -51,6 +51,7 @@ def test_writes_all_files(tmp_path):
         assert (b / f).is_file(), f
     user_data = (b / "user-data").read_text()
     net = (b / "network-config").read_text()
+    assert "  ethernets:\n    eth0:\n      dhcp4: true" in net   # a cable to the router works when the Wi-Fi does not
     assert user_data.startswith("#cloud-config\n")
     assert (b / "birdy/first-boot.sh").read_text() == (REPO / "deploy/first-boot.sh").read_text()
     assert "REPO=https://github.com/cinnah/pi-birdy.git" in (b / "birdy/env").read_text()

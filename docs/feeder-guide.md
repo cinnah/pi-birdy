@@ -60,7 +60,8 @@ When Yassine says there is a new version: open the page, go to **System**, press
 
 ## 8. If it does not work
 
-If the page still does not open after an hour:
+If the page still does not open after an hour, first try a network cable from the Pi to the
+FRITZ!Box, unplug the power, plug it in again and wait 20 minutes. If that does not help:
 
 1. Unplug the Pi and take the card out.
 2. Put the card in a computer. A drive named **bootfs** appears.
