@@ -10,17 +10,23 @@ name = "home"
 # lon = -9.14
 
 [camera]
-main_size = [3280, 2464]   # full-res stills. Drop to [1640, 1232] if the
-                           # camera fails to allocate buffers (CMA memory).
-lores_size = [320, 240]    # analysis stream; ROI coordinates use this size.
-                           # main_size and lores_size must share an aspect
-                           # ratio (checked at start): the motion crop is
-                           # drawn in lores coordinates.
+# Frame sizes. Left out (the default) = auto: birdy asks the camera at start and
+# uses its full sensor for stills and 320 wide with the same shape for the
+# analysis stream (Camera Module 2: 3280x2464 / 320x240; Camera Module 3:
+# 4608x2592 / 320x180). Set both or neither. Sizes set here are used only when
+# their shape matches the camera found; otherwise auto is used for that run
+# (one warning). main_size and lores_size must share an aspect ratio: the motion
+# crop is drawn in lores coordinates (ROI coordinates use lores_size too).
+# On a Camera Module 2 that fails to allocate buffers (CMA memory), use:
+# main_size = [1640, 1232]
+# lores_size = [320, 240]
 jpeg_quality = 90
 
 [motion]
 # Polygon around the feeder, in lores_size pixel coordinates.
-# Run `birdy roi` to save a frame and pick the points.
+# Draw it on /settings (or run `birdy roi` to save a frame and pick the points).
+# A polygon that does not fit the frame (drawn for another camera) is not used:
+# birdy watches the whole frame until it is drawn again.
 roi = [[40, 60], [280, 60], [280, 220], [40, 220]]
 pixel_threshold = 25       # per-pixel grey-level change to count as "changed"
 min_area = 150             # changed pixels inside ROI needed to trigger

@@ -2,7 +2,8 @@ from pathlib import Path
 
 import pytest
 
-from birdy.config import ConfigError, load_config
+from birdy import config as config_mod
+from birdy.config import ConfigError, auto_sizes, load_config
 
 MINIMAL = """
 [site]
@@ -84,15 +85,27 @@ def _with_site(extra: str) -> str:
         (_with_site("lat = 0\nlon = -181"), "site.lon"),
         (MINIMAL + "\n[web]\nport = 0\n", "web.port"),
         (MINIMAL + "\n[web]\nport = 65536\n", "web.port"),
-        (MINIMAL.replace("[10, 10]", "[320, 10]"), "motion.roi point .* outside camera.lores_size"),
-        (MINIMAL.replace("[0, 10]]", "[0, 240]]"), "motion.roi point .* outside camera.lores_size"),
-        (MINIMAL.replace("[0, 0], [10, 0]", "[-1, 0], [10, 0]"), "motion.roi point .* outside camera.lores_size"),
-        (MINIMAL + "\n[camera]\nmain_size = [8, 8]\nlores_size = [8, 8]\n", "motion.roi point .* outside camera.lores_size"),
     ],
 )
 def test_range_checks(tmp_path, text, key):
     with pytest.raises(ConfigError, match=key):
         load_config(write(tmp_path, text))
+
+
+@pytest.mark.parametrize(
+    "text, frame",
+    [
+        (MINIMAL.replace("[10, 10]", "[320, 10]"), (320, 240)),
+        (MINIMAL.replace("[0, 10]]", "[0, 240]]"), (320, 240)),
+        (MINIMAL.replace("[0, 0], [10, 0]", "[-1, 0], [10, 0]"), (320, 240)),
+        (MINIMAL + "\n[camera]\nmain_size = [8, 8]\nlores_size = [8, 8]\n", (8, 8)),
+    ],
+)
+def test_roi_outside_the_frame_falls_back_to_the_whole_frame(tmp_path, text, frame):
+    cfg = load_config(write(tmp_path, text))
+    w, h = frame
+    assert cfg.motion.roi == ((0, 0), (w - 1, 0), (w - 1, h - 1), (0, h - 1))
+    assert cfg.motion.roi_reset is True
 
 
 @pytest.mark.parametrize(
@@ -339,6 +352,88 @@ def test_camera_size_must_be_positive(tmp_path):
     bad = MINIMAL + "\n[camera]\nmain_size = [0, 2464]\n"
     with pytest.raises(ConfigError, match="must be positive"):
         load_config(write(tmp_path, bad))
+
+
+# --- frame sizes follow the camera's sensor ---
+
+V2 = (3280, 2464)
+CAM3 = (4608, 2592)
+SENSOR_ROI = MINIMAL.replace("[[0, 0], [10, 0], [10, 10], [0, 10]]", "[[40, 60], [280, 60], [280, 220], [40, 220]]")
+
+
+@pytest.fixture
+def sensor(monkeypatch):
+    """Sets the process's sensor for one test; restored (and the warn-once memory cleared) after."""
+    monkeypatch.setattr(config_mod, "_sensor", None)
+    monkeypatch.setattr(config_mod, "_warned", set())
+    return config_mod.set_sensor
+
+
+def test_auto_sizes():
+    assert auto_sizes(V2) == ((3280, 2464), (320, 240))
+    assert auto_sizes(CAM3) == ((4608, 2592), (320, 180))
+
+
+def test_no_sizes_and_no_sensor_is_the_v2(tmp_path, sensor):
+    cfg = load_config(write(tmp_path, MINIMAL))
+    assert (cfg.camera.main_size, cfg.camera.lores_size) == ((3280, 2464), (320, 240))
+    assert cfg.camera.auto is True
+
+
+def test_no_sizes_follow_a_camera_module_3(tmp_path, sensor):
+    sensor(CAM3)
+    cfg = load_config(write(tmp_path, MINIMAL))
+    assert (cfg.camera.main_size, cfg.camera.lores_size) == ((4608, 2592), (320, 180))
+    assert cfg.camera.auto is True
+
+
+V2_SIZES = "\n[camera]\nmain_size = [3280, 2464]\nlores_size = [320, 240]\n"
+
+
+def test_v2_sizes_in_the_file_are_kept_on_a_v2(tmp_path, sensor):
+    sensor(V2)
+    cfg = load_config(write(tmp_path, MINIMAL + V2_SIZES))
+    assert (cfg.camera.main_size, cfg.camera.lores_size) == ((3280, 2464), (320, 240))
+    assert cfg.camera.auto is False
+
+
+def test_v2_sizes_in_the_file_give_way_to_a_camera_module_3(tmp_path, sensor, caplog):
+    sensor(CAM3)
+    p = write(tmp_path, MINIMAL + V2_SIZES)
+    with caplog.at_level("WARNING", logger="birdy.config"):
+        cfg = load_config(p)
+        load_config(p)      # the watcher and the settings page reload: no second line
+    assert (cfg.camera.main_size, cfg.camera.lores_size) == ((4608, 2592), (320, 180))
+    assert cfg.camera.auto is True
+    lines = [r.message for r in caplog.records if "do not match the camera" in r.message]
+    assert lines == ["camera sizes in birdy.toml (3280x2464) do not match the camera (4608x2592); using 4608x2592 / 320x180"]
+
+
+def test_the_half_size_fallback_is_kept_on_a_v2(tmp_path, sensor):
+    sensor(V2)
+    cfg = load_config(write(tmp_path, MINIMAL + "\n[camera]\nmain_size = [1640, 1232]\nlores_size = [320, 240]\n"))
+    assert cfg.camera.main_size == (1640, 1232) and cfg.camera.auto is False
+
+
+@pytest.mark.parametrize("line", ["main_size = [3280, 2464]", "lores_size = [320, 240]"])
+def test_one_size_alone_is_an_error(tmp_path, sensor, line):
+    with pytest.raises(ConfigError, match="camera.main_size and camera.lores_size must be set together"):
+        load_config(write(tmp_path, MINIMAL + f"\n[camera]\n{line}\n"))
+
+
+def test_a_v2_watch_area_on_a_camera_module_3_becomes_the_whole_frame(tmp_path, sensor, caplog):
+    sensor(CAM3)
+    p = write(tmp_path, SENSOR_ROI)
+    with caplog.at_level("WARNING", logger="birdy.config"):
+        cfg = load_config(p)
+        load_config(p)
+    assert cfg.motion.roi == ((0, 0), (319, 0), (319, 179), (0, 179))
+    assert cfg.motion.roi_reset is True
+    assert len([r for r in caplog.records if "motion.roi" in r.message]) == 1
+    # back on a v2 the stored polygon is used again (the file was never rewritten)
+    sensor(V2)
+    cfg = load_config(p)
+    assert cfg.motion.roi == ((40, 60), (280, 60), (280, 220), (40, 220)) and cfg.motion.roi_reset is False
 
 
 def test_detector_defaults(tmp_path):

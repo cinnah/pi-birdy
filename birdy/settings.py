@@ -12,7 +12,7 @@ from pathlib import Path
 
 import tomli_w
 
-from birdy.config import Config, ConfigError, load_config
+from birdy.config import Config, ConfigError, load_config, roi_point_outside
 
 Point = tuple[int, int]
 
@@ -108,6 +108,14 @@ def _plain(value):
     return value
 
 
+def _written(config: Config, section: str, f: dataclasses.Field) -> bool:
+    """Whether a field belongs in birdy.toml: not the flags load_config derives
+    (metadata toml=False), not frame sizes that came from the sensor."""
+    if f.metadata.get("toml") is False:
+        return False
+    return not (section == "camera" and config.camera.auto and f.name in ("main_size", "lores_size"))
+
+
 def config_to_dict(config: Config) -> dict:
     """Every key of the config as plain TOML-serialisable values (paths absolute, no None).
     Read off the dataclasses, so a new key needs no line here."""
@@ -115,7 +123,8 @@ def config_to_dict(config: Config) -> dict:
         section.name: {
             f.name: _plain(value)
             for f in dataclasses.fields(getattr(config, section.name))
-            if (value := getattr(getattr(config, section.name), f.name)) is not None
+            if _written(config, section.name, f)
+            and (value := getattr(getattr(config, section.name), f.name)) is not None
         }
         for section in dataclasses.fields(config)
     }
@@ -179,6 +188,12 @@ def save_settings(path: Path, current: Config, patch: SettingsPatch) -> Config:
 
     On any failure the original file is untouched and the temp file is removed.
     """
+    # load_config no longer rejects a polygon outside the frame (it falls back to the whole
+    # frame after a camera change), so a drawn one is checked here against the running frame.
+    outside = roi_point_outside(patch.roi, current.camera.lores_size)
+    if outside is not None:
+        lw, lh = current.camera.lores_size
+        raise ConfigError(f"motion.roi point [{outside[0]}, {outside[1]}] is outside camera.lores_size {lw}x{lh}")
     # Resolve so a symlinked birdy.toml has its target rewritten, not the link replaced.
     path = Path(path).resolve()
     data = apply_patch(config_to_dict(current), patch)

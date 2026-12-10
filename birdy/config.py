@@ -19,6 +19,43 @@ class ConfigError(ValueError):
     pass
 
 
+V2_SENSOR = (3280, 2464)   # Camera Module 2: the sizes used when no camera has answered
+
+# The attached camera's sensor, set once at service start (cmd_run asks the camera), so every
+# load_config in the process (start, the watcher, a settings save) resolves the same sizes.
+_sensor: tuple[int, int] | None = None
+# Warnings already logged: the watcher and the settings page reload the file; say each once.
+_warned: set[str] = set()
+
+
+def set_sensor(size: tuple[int, int] | None) -> None:
+    global _sensor
+    _sensor = None if size is None else (int(size[0]), int(size[1]))
+
+
+def auto_sizes(sensor: tuple[int, int]) -> tuple[tuple[int, int], tuple[int, int]]:
+    """(main, lores): the full sensor, and 320 wide with its aspect ratio, even height."""
+    w, h = sensor
+    return (w, h), (320, round(320 * h / w / 2) * 2)      # 3280x2464 -> 320x240, 4608x2592 -> 320x180
+
+
+def roi_point_outside(roi: tuple[Point, ...], size: tuple[int, int]) -> Point | None:
+    """The first ROI point outside a frame of `size`, or None when the polygon fits."""
+    w, h = size
+    return next(((x, y) for x, y in roi if not (0 <= x < w and 0 <= y < h)), None)
+
+
+def _warn_once(message: str) -> None:
+    if message not in _warned:
+        _warned.add(message)
+        log.warning(message)
+
+
+def _same_aspect(a: tuple[int, int], b: tuple[int, int]) -> bool:
+    """Within 1 % of `a`'s aspect ratio."""
+    return abs(a[0] / a[1] - b[0] / b[1]) <= 0.01 * (a[0] / a[1])
+
+
 @dataclass(frozen=True)
 class SiteConfig:
     name: str
@@ -31,6 +68,8 @@ class CameraConfig:
     main_size: tuple[int, int]
     lores_size: tuple[int, int]
     jpeg_quality: int
+    # The sizes came from the sensor, not the file: a settings-page save leaves them out.
+    auto: bool = field(default=False, metadata={"toml": False})
 
 
 @dataclass(frozen=True)
@@ -40,6 +79,8 @@ class MotionConfig:
     min_area: int
     background_alpha: float
     cooldown_seconds: float
+    # The stored polygon did not fit the frame (another camera): the whole frame is watched.
+    roi_reset: bool = field(default=False, metadata={"toml": False})
 
 
 @dataclass(frozen=True)
@@ -148,6 +189,31 @@ def _size(v: Any, name: str) -> tuple[int, int]:
     if v[0] <= 0 or v[1] <= 0:
         raise ConfigError(f"{name} must be positive")
     return (v[0], v[1])
+
+
+def _camera_sizes(cam: dict[str, Any]) -> tuple[tuple[int, int], tuple[int, int], bool]:
+    """(main_size, lores_size, auto). Both left out = auto, from the sensor (the v2 when unknown).
+    Sizes in the file are used unless they do not fit the attached camera's shape."""
+    main = _size(cam["main_size"], "camera.main_size") if "main_size" in cam else None
+    lores = _size(cam["lores_size"], "camera.lores_size") if "lores_size" in cam else None
+    if main is None and lores is None:
+        return *auto_sizes(_sensor or V2_SENSOR), True
+    _check(main is not None and lores is not None,
+           "camera.main_size and camera.lores_size must be set together (or both left out)")
+    _check(
+        _same_aspect(main, lores),
+        "camera.main_size and camera.lores_size must have the same aspect ratio (the motion crop is drawn in lores coordinates)",
+    )
+    if _sensor is not None and not _same_aspect(_sensor, main):
+        # Another camera than the one the file was written for (v2 numbers on a Camera 3):
+        # run with the sensor's sizes, leave the file alone so the old camera still fits it.
+        auto_main, auto_lores = auto_sizes(_sensor)
+        _warn_once(
+            f"camera sizes in birdy.toml ({main[0]}x{main[1]}) do not match the camera ({_sensor[0]}x{_sensor[1]}); "
+            f"using {auto_main[0]}x{auto_main[1]} / {auto_lores[0]}x{auto_lores[1]}"
+        )
+        return auto_main, auto_lores, True
+    return main, lores, False
 
 
 def _roi(v: Any) -> tuple[Point, ...]:
@@ -263,13 +329,7 @@ def load_config(path: Path) -> Config:
         _check(-180 <= lon <= 180, "site.lon must be between -180 and 180")
 
     cam = raw.get("camera", {})
-    main_size = _size(cam.get("main_size", [3280, 2464]), "camera.main_size")
-    lores_size = _size(cam.get("lores_size", [320, 240]), "camera.lores_size")
-    (mw, mh), (lw0, lh0) = main_size, lores_size
-    _check(
-        abs(mw / mh - lw0 / lh0) <= 0.01 * (mw / mh),
-        "camera.main_size and camera.lores_size must have the same aspect ratio (the motion crop is drawn in lores coordinates)",
-    )
+    main_size, lores_size, camera_auto = _camera_sizes(cam)
     jpeg_quality = _num(cam, "camera", "jpeg_quality", 90, int)
     _check(1 <= jpeg_quality <= 100, "camera.jpeg_quality must be between 1 and 100")
 
@@ -278,8 +338,17 @@ def load_config(path: Path) -> Config:
         raise ConfigError("motion.roi is required")
     roi = _roi(mot["roi"])
     lw, lh = lores_size
-    for x, y in roi:
-        _check(0 <= x < lw and 0 <= y < lh, f"motion.roi point [{x}, {y}] is outside camera.lores_size {lw}x{lh}")
+    roi_reset = False
+    outside = roi_point_outside(roi, lores_size)
+    if outside is not None:
+        # Drawn for another camera's frame (320x240 on a 320x180 Camera 3): watch the whole frame
+        # until it is drawn again. The file keeps the old polygon for when that camera comes back.
+        _warn_once(
+            f"motion.roi point [{outside[0]}, {outside[1]}] is outside the {lw}x{lh} frame; "
+            "watching the whole frame until the watch area is drawn again on /settings"
+        )
+        roi = ((0, 0), (lw - 1, 0), (lw - 1, lh - 1), (0, lh - 1))
+        roi_reset = True
     pixel_threshold = _num(mot, "motion", "pixel_threshold", 25, int)
     _check(pixel_threshold >= 0, "motion.pixel_threshold must be >= 0")
     min_area = _num(mot, "motion", "min_area", 150, int)
@@ -368,13 +437,14 @@ def load_config(path: Path) -> Config:
 
     return Config(
         site=SiteConfig(name=str(site["name"]), lat=lat, lon=lon),
-        camera=CameraConfig(main_size=main_size, lores_size=lores_size, jpeg_quality=jpeg_quality),
+        camera=CameraConfig(main_size=main_size, lores_size=lores_size, jpeg_quality=jpeg_quality, auto=camera_auto),
         motion=MotionConfig(
             roi=roi,
             pixel_threshold=pixel_threshold,
             min_area=min_area,
             background_alpha=background_alpha,
             cooldown_seconds=cooldown_seconds,
+            roi_reset=roi_reset,
         ),
         daylight=DaylightConfig(margin_minutes=margin_minutes),
         classifier=ClassifierConfig(

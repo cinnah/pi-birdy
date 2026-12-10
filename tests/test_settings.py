@@ -285,10 +285,40 @@ def test_config_to_dict_covers_every_field(tmp_path):
         for section in dataclasses.fields(Config):
             sub = getattr(cfg, section.name)
             for f in dataclasses.fields(sub):
-                if getattr(sub, f.name) is None:
+                auto_size = section.name == "camera" and cfg.camera.auto and f.name in ("main_size", "lores_size")
+                if getattr(sub, f.name) is None or f.metadata.get("toml") is False or auto_size:
                     assert f.name not in d[section.name]
                 else:
                     assert f.name in d[section.name], f"{section.name}.{f.name}"
+
+
+def test_config_to_dict_leaves_out_sizes_that_came_from_the_sensor(tmp_path, config):
+    assert config.camera.auto is True
+    d = config_to_dict(config)
+    assert not {"main_size", "lores_size", "auto"} & set(d["camera"])
+    assert "roi_reset" not in d["motion"]
+    path = tmp_path / "birdy.toml"
+    path.write_text(FULL_TOML)
+    d = config_to_dict(load_config(path))
+    assert d["camera"]["main_size"] == [1920, 1440] and d["camera"]["lores_size"] == [640, 480]
+    assert "auto" not in d["camera"] and "roi_reset" not in d["motion"]
+
+
+def test_save_rejects_a_watch_area_outside_the_frame(tmp_path, monkeypatch):
+    from birdy import config as config_mod
+
+    monkeypatch.setattr(config_mod, "_sensor", None)
+    monkeypatch.setattr(config_mod, "_warned", set())
+    config_mod.set_sensor((4608, 2592))
+    path = tmp_path / "birdy.toml"
+    path.write_text('[site]\nname = "t"\n[motion]\nroi = [[0, 0], [100, 0], [100, 100]]\n')
+    cfg = load_config(path)
+    assert cfg.camera.lores_size == (320, 180)
+    before = path.read_bytes()
+    with pytest.raises(ConfigError, match=r"motion.roi point \[300, 200\]"):
+        save_settings(path, cfg, default_patch(cfg, roi=((0, 0), (300, 200), (0, 100))))
+    assert path.read_bytes() == before
+    assert not path.with_suffix(".toml.tmp").exists()
 
 
 def test_save_cleans_tmp_on_oserror(config_path, config, monkeypatch):
