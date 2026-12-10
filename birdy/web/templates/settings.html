@@ -610,7 +610,7 @@
       <p>Read once at startup. To change these, edit birdy.toml on the Pi and restart.</p>
     </header>
     <dl class="sys">
-    {% if update %}<div><dt>version</dt><dd>{{ 'updating… the page comes back in a few minutes' if update.running else (update.version or 'deployed from the Mac') }}</dd></div>{% endif %}
+    {% if update %}<div><dt>version</dt><dd>{{ 'updating… keep the power on; the page comes back in a few minutes' if update.running else (update.version or 'deployed from the Mac') }}</dd></div>{% endif %}
     <div><dt>camera</dt><dd>{{ camera_line }}</dd></div>
     {% for k, val in readonly.items() %}<div><dt>{{ k }}</dt><dd>{{ val }}</dd></div>{% endfor %}
     </dl>

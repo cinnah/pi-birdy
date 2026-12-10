@@ -1,0 +1,18 @@
+[Unit]
+Description=Finish a birdy update that a power cut interrupted
+Wants=network-online.target
+After=network-online.target
+# deploy/update.sh leaves this file (holding its log's path) until it has finished.
+ConditionPathExists=/home/yassine/pi-birdy/.update-in-progress
+
+[Service]
+Type=oneshot
+User=yassine
+WorkingDirectory=/home/yassine/pi-birdy
+ExecStart=/bin/bash -c 'exec /bin/bash deploy/update.sh "$(cat .update-in-progress)"'
+TimeoutStartSec=3600
+Restart=on-failure
+RestartSec=600
+
+[Install]
+WantedBy=multi-user.target

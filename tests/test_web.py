@@ -1591,7 +1591,7 @@ def test_update_refused_when_not_possible_or_running(store, state, live, config_
     assert c.post("/settings/update", follow_redirects=False).status_code == 503 and up.started == 0
     c, up = _updater_client(store, state, live, config_path, running=True)
     page = c.get("/settings").text
-    assert "updating… the page comes back in a few minutes" in page and 'form="update"' not in page
+    assert "updating… keep the power on; the page comes back in a few minutes" in page and 'form="update"' not in page
     assert c.post("/settings/update", follow_redirects=False).status_code == 409 and up.started == 0
 
 

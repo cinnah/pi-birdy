@@ -56,7 +56,8 @@ Telegram message with a photo at each bird visit.
 ## 7. Updates
 
 When Yassine says there is a new version: open the page, go to **System**, press
-**Update birdy**. It takes a few minutes and comes back by itself.
+**Update birdy**. It takes a few minutes and comes back by itself. Leave the power plugged in
+while it runs.
 
 ## 8. If it does not work
 

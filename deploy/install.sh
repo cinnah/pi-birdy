@@ -66,7 +66,10 @@ fi
 
 # The unit file is written for this user and this folder (deploy/birdy.service is the template).
 sed -e "s|^User=.*|User=$USER|" -e "s|/home/yassine/pi-birdy|$PWD|g" deploy/birdy.service | sudo tee /etc/systemd/system/birdy.service >/dev/null
+# Finishes an update a power cut interrupted (deploy/update.sh), at the next boot.
+sed -e "s|^User=.*|User=$USER|" -e "s|/home/yassine/pi-birdy|$PWD|g" deploy/birdy-repair.service | sudo tee /etc/systemd/system/birdy-repair.service >/dev/null
 sudo systemctl daemon-reload
+sudo systemctl enable birdy-repair
 sudo systemctl enable --now birdy
 
 PORT=$(sed -n '/^\[web\]/,/^\[/s/^port *= *\([0-9]*\).*/\1/p' birdy.toml | head -1); PORT="${PORT:-8000}"

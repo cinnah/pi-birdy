@@ -165,7 +165,32 @@ def test_update_script_restarts_only_after_a_good_pull_and_install(tmp_path, pul
         # "Already up to date" still installs and restarts: that repairs a half-failed earlier update
         assert r.returncode == 0 and "install" in done and "sudo -n systemctl restart birdy" in done
         assert any(x.startswith("updated to b44c9bb") for x in lines)
+        assert not (repo / ".update-in-progress").exists()
     else:
+        # a failed install may have left the venv half written: the marker stays, for the repair at boot
+        assert (repo / ".update-in-progress").exists() == (pull_rc == 0)
         assert r.returncode != 0 and "restart" not in done
         assert lines[-1].startswith("update failed")
         assert ("install" in done) == (pull_rc == 0)
+
+
+def test_update_script_finishes_an_interrupted_update(tmp_path):
+    """The marker of a run a power cut interrupted: tidy the tree, then pull, install and restart as usual."""
+    repo, calls = _fake_repo(tmp_path, 0, 0)
+    log = tmp_path / "update.log"
+    (repo / ".update-in-progress").write_text(f"{log}\n")
+    env = {**os.environ, "PATH": f"{tmp_path / 'bin'}:{os.environ['PATH']}"}
+    r = subprocess.run(["bash", "deploy/update.sh", str(log)], cwd=repo, env=env)
+    done = calls.read_text().splitlines()
+    assert r.returncode == 0
+    assert done.index("git reset --hard -q") < done.index("git pull --ff-only") < done.index("install")
+    assert "sudo -n systemctl restart birdy" in done
+    assert not (repo / ".update-in-progress").exists()
+    assert "finishing an update that was interrupted" in log.read_text()
+
+
+def test_repair_unit_runs_the_update_script_with_the_marker(tmp_path):
+    unit = (REPO / "deploy" / "birdy-repair.service").read_text()
+    assert "ConditionPathExists=/home/yassine/pi-birdy/.update-in-progress" in unit
+    assert 'deploy/update.sh "$(cat .update-in-progress)"' in unit
+    assert "birdy-repair.service" in (REPO / "deploy" / "install.sh").read_text()
