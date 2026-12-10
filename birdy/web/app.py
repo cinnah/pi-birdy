@@ -31,6 +31,7 @@ from birdy.publish import authorized_keys_line, check_connection, create_publish
 from birdy.settings import FIELD_KEYS, parse_settings_form, save_settings
 from birdy.state import RuntimeState
 from birdy.store import FILTERS, Store
+from birdy.update import UpdateError
 
 log = logging.getLogger(__name__)
 
@@ -75,6 +76,7 @@ def create_app(
     publisher: Any | None = None,
     visits: Any | None = None,
     dslr: Any | None = None,
+    updater: Any | None = None,
 ) -> FastAPI:
     """Build the FastAPI app.
 
@@ -91,6 +93,9 @@ def create_app(
     still takes `not_bird`/`clear` corrections photo by photo, and species corrections are 503.
 
     `dslr` has `status()`; normally a `birdy.dslr.Dslr`; None = no second camera.
+
+    `updater` is a `birdy.update.Updater` (`version`, `available`, `running`, `start`, `last_log`,
+    `last_failed`); None = no Version row and no Update birdy button.
     """
     app = FastAPI(title="birdy")
     templates = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
@@ -344,6 +349,20 @@ def create_app(
         (mw, mh), (lw, lh) = cfg.camera.main_size, cfg.camera.lores_size
         return f"{state.camera_model} · {mw}×{mh} · analysis {lw}×{lh}"
 
+    def update_state() -> dict | None:
+        """What the System part shows about updating: None without an updater."""
+        if updater is None:
+            return None
+        running = updater.running()
+        return {
+            "version": updater.version(),
+            "available": updater.available(),
+            "running": running,
+            # while one runs its log is being rewritten: say nothing about the last one
+            "failed": not running and updater.last_failed(),
+            "log": "" if running else updater.last_log(),
+        }
+
     def settings_context(
         form: dict | None = None,
         error: tuple[str | None, str] | None = None,
@@ -412,6 +431,7 @@ def create_app(
             "focus_failed": state.camera_focus == "failed",
             # the stored watch area did not fit this camera's frame: the whole frame is watched
             "roi_reset": cfg.motion.roi_reset,
+            "update": update_state(),
             "readonly": {
                 "camera.jpeg_quality": cfg.camera.jpeg_quality,
                 "web.host": cfg.web.host,
@@ -520,6 +540,20 @@ def create_app(
             return _note(request, False, f"extra camera: {e}", 502)
         # Redirect: a page refresh must not fire the shutter again.
         return RedirectResponse("/settings#extra-camera", status_code=303)
+
+    @app.post("/settings/update", response_class=HTMLResponse)
+    async def settings_update(request: Request):
+        """Update birdy: git pull, install, restart, in a unit of its own (deploy/update.sh)."""
+        if updater is None or not await run_in_threadpool(updater.available):
+            return _note(request, False, "this feeder cannot update itself from this page", 503)
+        if await run_in_threadpool(updater.running):
+            return _note(request, False, "an update is already running", 409)
+        try:
+            await run_in_threadpool(updater.start)
+        except UpdateError as e:
+            return _note(request, False, f"update: {e}", 502)
+        log.info("update started from the web page")
+        return RedirectResponse("/settings#system", status_code=303)
 
     @app.post("/settings/test-alert", response_class=HTMLResponse)
     async def settings_test_alert(request: Request):

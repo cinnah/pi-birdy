@@ -154,6 +154,8 @@ code { font-family: var(--mono); font-stretch: 87.5%; }
 .btn:disabled:hover { border-color: var(--rule-strong); }
 .btn.primary { background: var(--primary); color: var(--on-primary); border-color: var(--primary); }
 .btn.sm { min-height: 32px; padding: 0 12px; font-size: 11px; }
+/* armed (two-tap confirm, "Sure?"): dark text on REC red in every state */
+.btn.armed, .btn.armed:hover, .btn.armed:active { background: #ff4d3d; border-color: #ff4d3d; color: #0c0d0c; }
 .btn.primary:hover { background: var(--ink); color: var(--ground); border-color: var(--ink); }
 /* nothing to do: the sticker comes off, the outline stays */
 .btn.primary:disabled, .btn.primary:disabled:hover { background: transparent; color: var(--dim); border-color: var(--rule-strong); }

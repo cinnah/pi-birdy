@@ -59,8 +59,7 @@
   .bulk p { margin: 0; flex: 1; min-width: 16em; }
   .bulk b { color: var(--ink); font-family: var(--mono); }
   /* armed ("Sure?") beats hover/active/del colours in every state: dark text on REC red */
-  .acts .pb.armed, .acts .pb.armed:hover, .acts .pb.armed:active,
-  .bulk .btn.armed, .bulk .btn.armed:hover, .bulk .btn.armed:active {
+  .acts .pb.armed, .acts .pb.armed:hover, .acts .pb.armed:active {
     background: #ff4d3d; border-color: #ff4d3d; color: #0c0d0c;
   }
   .tile img, .tile .nothumb { display: block; width: 100%; aspect-ratio: 4 / 3; object-fit: cover; }
@@ -288,16 +287,6 @@
 
 {% block scripts %}
 <script>
-// Deleting can't be undone: the first tap arms the button, a second tap within 4 s submits.
-document.querySelectorAll('form[data-confirm]').forEach(f => f.addEventListener('submit', e => {
-  const b = f.querySelector('button[type=submit]');
-  if (b.dataset.armed) return;
-  e.preventDefault();
-  const label = b.textContent;
-  b.dataset.armed = '1'; b.textContent = f.dataset.confirm; b.classList.add('armed');
-  setTimeout(() => { delete b.dataset.armed; b.textContent = label; b.classList.remove('armed'); }, 4000);
-}));
-
 // Lightbox: a tile's photo (or its Model view, the crop the model classified, or its other camera's
 // photo: the Pi photo / extra-camera frame link) opens over the grid;
 // arrows/keys/swipe step through this page's photos in the current view, MODEL VIEW or M switches it.

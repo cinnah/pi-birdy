@@ -137,6 +137,7 @@ def cmd_run(config: Config, config_path: Path) -> int:
     from birdy.retention import RetentionJob
     from birdy.state import RuntimeState
     from birdy.watcher import ConfigWatcher
+    from birdy.update import Updater
     from birdy.web.app import create_app
 
     # Bound before any thread starts, so a taken port exits cleanly for systemd to retry.
@@ -221,10 +222,12 @@ def cmd_run(config: Config, config_path: Path) -> int:
     watcher = ConfigWatcher(config_path, live)
     watcher.start()
 
+    # "Update birdy" on /settings: this folder (a git clone on a ready-made card), log in data/.
+    updater = Updater(repo=Path(__file__).resolve().parent.parent, data_dir=config.storage.data_dir)
     app = create_app(
         store, state, live, config_path,
         queue_depth=pipeline.queue_depth, classifier=clf, notifier=notifier, publisher=publisher,
-        visits=visits, dslr=dslr,
+        visits=visits, dslr=dslr, updater=updater,
     )
     server = uvicorn.Server(uvicorn.Config(app, host=config.web.host, port=config.web.port, log_level="warning"))
     web_thread = threading.Thread(

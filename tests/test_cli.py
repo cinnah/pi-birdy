@@ -867,3 +867,30 @@ def test_sensor_helper_never_raises(monkeypatch, caplog):
     with caplog.at_level("WARNING", logger="birdy"):
         assert cli._sensor() is None
     assert "Failed to acquire camera" in caplog.text
+
+
+def test_cmd_run_gives_the_page_an_updater_for_this_folder(config_path, monkeypatch):
+    import dataclasses
+
+    import birdy.web.app as webapp
+    from birdy import cli
+    from birdy.config import load_config
+    from birdy.update import Updater
+
+    cfg = load_config(config_path)
+    cfg = dataclasses.replace(cfg, web=dataclasses.replace(cfg.web, port=_free_port()))
+    monkeypatch.setattr(cli, "_classifier", lambda c, l: object())
+    monkeypatch.setattr("birdy.capture.run_capture", lambda live, store, pipeline, state, stop: None)
+    seen = {}
+    real_create_app = webapp.create_app
+    monkeypatch.setattr(webapp, "create_app", lambda *a, **k: seen.update(updater=k.get("updater")) or real_create_app(*a, **k))
+    handlers = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT)}
+    try:
+        assert cli.cmd_run(cfg, config_path) == 0
+    finally:
+        for s, h in handlers.items():
+            signal.signal(s, h)
+    up = seen["updater"]
+    assert isinstance(up, Updater)
+    assert up.repo == Path(cli.__file__).resolve().parent.parent
+    assert up.log_path == cfg.storage.data_dir / "update.log"

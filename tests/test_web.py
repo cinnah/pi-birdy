@@ -1536,3 +1536,70 @@ def test_status_has_the_camera(client, state):
     state.update(camera_model="Camera Module 3", camera_size=(4608, 2592), camera_focus="ok")
     cam = client.get("/status").json()["camera"]
     assert cam == {"model": "Camera Module 3", "size": [4608, 2592], "focus": "ok"}
+
+
+class FakeUpdater:
+    def __init__(self, version="b44c9bb · 2026-12-02", available=True, running=False, failed=False, log=""):
+        self._version, self._available, self._running = version, available, running
+        self._failed, self._log = failed, log
+        self.started = 0
+
+    def version(self):
+        return self._version
+
+    def available(self):
+        return self._available
+
+    def running(self):
+        return self._running
+
+    def start(self):
+        self.started += 1
+
+    def last_log(self, lines=12):
+        return self._log
+
+    def last_failed(self):
+        return self._failed
+
+
+def _updater_client(store, state, live, config_path, **kw):
+    up = FakeUpdater(**kw)
+    return TestClient(create_app(store, state, live, config_path, updater=up)), up
+
+
+def test_no_version_row_without_an_updater(client):
+    page = client.get("/settings").text
+    assert "<dt>version</dt>" not in page and 'form="update"' not in page
+    assert client.post("/settings/update", follow_redirects=False).status_code == 503
+
+
+def test_update_button_starts_the_update(store, state, live, config_path):
+    c, up = _updater_client(store, state, live, config_path)
+    page = c.get("/settings").text
+    assert "<dt>version</dt><dd>b44c9bb · 2026-12-02</dd>" in page
+    assert 'form="update"' in page and re.search(r'<form[^>]*action="/settings/update"[^>]*data-confirm=', page)
+    assert "form[data-confirm]" in page and "form[data-confirm]" in c.get("/").text   # one confirm, both pages
+    r = c.post("/settings/update", follow_redirects=False)
+    assert r.status_code == 303 and r.headers["location"] == "/settings#system" and up.started == 1
+
+
+def test_update_refused_when_not_possible_or_running(store, state, live, config_path):
+    c, up = _updater_client(store, state, live, config_path, version=None, available=False)
+    page = c.get("/settings").text
+    assert "<dt>version</dt><dd>deployed from the Mac</dd>" in page and 'form="update"' not in page
+    assert c.post("/settings/update", follow_redirects=False).status_code == 503 and up.started == 0
+    c, up = _updater_client(store, state, live, config_path, running=True)
+    page = c.get("/settings").text
+    assert "updating… the page comes back in a few minutes" in page and 'form="update"' not in page
+    assert c.post("/settings/update", follow_redirects=False).status_code == 409 and up.started == 0
+
+
+def test_a_failed_update_shows_its_log_escaped(store, state, live, config_path):
+    c, _ = _updater_client(store, state, live, config_path, failed=True,
+                           log="error: <script>alert(1)</script>\nupdate failed: see above")
+    page = c.get("/settings").text
+    assert "The last update failed" in page
+    assert "<pre" in page and "&lt;script&gt;alert(1)&lt;/script&gt;" in page and "<script>alert(1)" not in page
+    c, _ = _updater_client(store, state, live, config_path)
+    assert "The last update failed" not in c.get("/settings").text

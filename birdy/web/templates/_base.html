@@ -55,6 +55,18 @@
   document.addEventListener('visibilitychange', poll);
 })();
 </script>
+<script>
+// Two-tap confirm (Delete, Update birdy): on a form with data-confirm the first tap arms the
+// button, a second tap within 4 s submits. The button may sit outside its form (form="…").
+document.querySelectorAll('form[data-confirm]').forEach(f => f.addEventListener('submit', e => {
+  const b = e.submitter || f.querySelector('button[type=submit]');
+  if (!b || b.dataset.armed) return;
+  e.preventDefault();
+  const label = b.textContent;
+  b.dataset.armed = '1'; b.textContent = f.dataset.confirm; b.classList.add('armed');
+  setTimeout(() => { delete b.dataset.armed; b.textContent = label; b.classList.remove('armed'); }, 4000);
+}));
+</script>
 {% block scripts %}{% endblock %}
 </body>
 </html>

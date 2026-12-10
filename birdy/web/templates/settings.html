@@ -208,6 +208,7 @@
   .sys div { display: grid; grid-template-columns: minmax(0, 15em) minmax(0, 1fr); gap: 12px; padding: 7px 0; border-bottom: 1px solid var(--rule); }
   .sys dt { color: var(--dim); }
   .sys dd { margin: 0; overflow-wrap: anywhere; }
+  .sys-log { margin: 0 0 4px; padding: 10px 12px; border: 1px solid var(--rule); font: 400 12px/1.4 var(--mono); font-stretch: 87.5%; white-space: pre-wrap; overflow-wrap: anywhere; }
 
   .savebar {
     position: sticky; bottom: 0; z-index: 5; display: flex; align-items: center; gap: 12px;
@@ -295,6 +296,7 @@
 <form method="post" action="/settings/publish-check" id="publish-check"></form>
 <form method="post" action="/settings/dslr-frame" id="dslr-frame"></form>
 <form method="post" action="/camera/refocus" id="refocus"><input type="hidden" name="next" value="/settings"></form>
+<form method="post" action="/settings/update" id="update" data-confirm="Update now? Tap again"></form>
 <div class="cambar">{% with camera_next = '/settings' %}{% include "_camera.html" %}{% endwith %}
 </div>
 {% if error_message or test_result %}
@@ -608,9 +610,20 @@
       <p>Read once at startup. To change these, edit birdy.toml on the Pi and restart.</p>
     </header>
     <dl class="sys">
+    {% if update %}<div><dt>version</dt><dd>{{ 'updating… the page comes back in a few minutes' if update.running else (update.version or 'deployed from the Mac') }}</dd></div>{% endif %}
     <div><dt>camera</dt><dd>{{ camera_line }}</dd></div>
     {% for k, val in readonly.items() %}<div><dt>{{ k }}</dt><dd>{{ val }}</dd></div>{% endfor %}
     </dl>
+    {% if update and update.available and not update.running %}
+    <div class="action">
+      <button class="btn" type="submit" form="update">Update birdy</button>
+      <p class="hint">Fetches the newest birdy, installs it and restarts. Takes a few minutes; no photos meanwhile. Unsaved changes on this page are lost.</p>
+    </div>
+    {% endif %}
+    {% if update and update.failed %}
+    <div class="msg bad" role="status" style="margin: 14px 0 8px">The last update failed. birdy kept running the version above. The end of its log:</div>
+    <pre class="sys-log">{{ update.log }}</pre>
+    {% endif %}
   </section>
 
   {% if saved %}
