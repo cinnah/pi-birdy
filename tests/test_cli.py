@@ -825,3 +825,45 @@ def test_dslr_error_is_reported(config_path, monkeypatch, capsys):
     monkeypatch.setattr("birdy.cli.Dslr", Broken)
     assert cli.main(["--config", str(config_path), "dslr", "info"]) == 1
     assert "No camera found." in capsys.readouterr().err
+
+
+def test_cmd_run_resolves_the_frame_from_the_camera_found(config_path, monkeypatch):
+    from birdy import capture, cli
+    from birdy import config as config_mod
+    from birdy.config import load_config
+
+    monkeypatch.setattr(config_mod, "_sensor", None)      # restored after: set_sensor is process-wide
+    monkeypatch.setattr(config_mod, "_warned", set())
+    config_path.write_text(config_path.read_text() + f'\n[web]\nhost = "127.0.0.1"\nport = {_free_port()}\n')
+    cfg = load_config(config_path)
+    assert cfg.camera.lores_size == (320, 240)            # what main() loaded before the camera was asked
+    monkeypatch.setattr(cli, "_sensor", lambda: capture.SensorInfo("Camera Module 3", (4608, 2592), True))
+    monkeypatch.setattr(cli, "_classifier", lambda c, l: object())
+    seen = {}
+
+    def fake_run_capture(live, store, pipeline, state, stop):
+        seen.update(live=live, pipeline=pipeline, camera=state.snapshot()["camera"])
+
+    monkeypatch.setattr(capture, "run_capture", fake_run_capture)
+    handlers = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT)}
+    try:
+        assert cli.cmd_run(cfg, config_path) == 0
+    finally:
+        for s, h in handlers.items():
+            signal.signal(s, h)
+    assert seen["pipeline"]._lores_size == (320, 180)
+    assert seen["live"].get().camera.main_size == (4608, 2592)
+    assert seen["live"].get().motion.roi_reset is True        # the v2 polygon does not fit 320x180
+    assert seen["camera"] == {"model": "Camera Module 3", "size": [4608, 2592], "focus": None}
+
+
+def test_sensor_helper_never_raises(monkeypatch, caplog):
+    from birdy import capture, cli
+
+    def boom():
+        raise RuntimeError("Failed to acquire camera")
+
+    monkeypatch.setattr(capture, "sensor_info", boom)
+    with caplog.at_level("WARNING", logger="birdy"):
+        assert cli._sensor() is None
+    assert "Failed to acquire camera" in caplog.text

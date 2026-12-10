@@ -14,6 +14,7 @@ from pathlib import Path
 
 import cv2
 
+from birdy import config as config_mod
 from birdy.classifier import CropLoader, ImageNetBirdClassifier, TwoStageClassifier
 from birdy.config import Config, ConfigError, load_config
 from birdy.detector import BirdDetector
@@ -101,6 +102,33 @@ def _listen_socket(host: str, port: int) -> socket.socket | None:
     return sock
 
 
+def _sensor():
+    """The attached camera (capture.sensor_info), or None: no camera, busy, or not a Pi. Never raises."""
+    try:
+        from birdy.capture import sensor_info
+
+        info = sensor_info()
+    except Exception as e:   # ImportError off the Pi; RuntimeError when the camera is busy
+        log.warning("camera: could not ask the camera what it is (%s); using the configured frame sizes", e)
+        return None
+    if info is None:
+        log.warning("camera: none found; using the configured frame sizes")
+    return info
+
+
+def _resolve_camera(config: Config, config_path: Path):
+    """Ask the camera what it is and reload the config with its frame sizes: (config, SensorInfo or None).
+    The sensor is set for the whole process, so the watcher and the settings page resolve the same sizes."""
+    info = _sensor()
+    if info is None:
+        return config, None
+    config_mod.set_sensor(info.size)
+    config = load_config(config_path)
+    log.info("camera: %s, %dx%d stills, %dx%d analysis",
+             info.model, *config.camera.main_size, *config.camera.lores_size)
+    return config, info
+
+
 def cmd_run(config: Config, config_path: Path) -> int:
     import uvicorn
 
@@ -117,12 +145,22 @@ def cmd_run(config: Config, config_path: Path) -> int:
     except OSError as e:
         log.error("web server failed to start on %s:%d: %s", config.web.host, config.web.port, e)
         return 1
+    # Before anything is built from the frame sizes (classifier crop, pipeline, capture loop).
+    try:
+        config, camera = _resolve_camera(config, config_path)
+    except (ConfigError, OSError, tomllib.TOMLDecodeError) as e:   # the file changed since main() read it
+        log.error("config error: %s: %s", config_path, e)
+        if sock is not None:
+            sock.close()
+        return 2
 
     live = LiveConfig(config)
     store = Store(config.storage.data_dir)
     # Startup config only: site name isn't live-editable and lat/lon in the DB are informational.
     store.set_site(config.site.name, config.site.lat, config.site.lon)
     state = RuntimeState()
+    if camera is not None:
+        state.update(camera_model=camera.model, camera_size=camera.size)
 
     # One classifier for the pipeline worker and the web upload box: it serialises inference
     # under its own lock (TFLite interpreters and the onnxruntime session are not thread-safe).
@@ -230,10 +268,12 @@ def cmd_run(config: Config, config_path: Path) -> int:
         store.close()
 
 
-def cmd_roi(config: Config, out: str) -> int:
+def cmd_roi(config: Config, out: str, config_path: Path | None = None) -> int:
 
     from birdy.capture import grab_lores_frame
 
+    if config_path is not None:
+        config, _ = _resolve_camera(config, config_path)   # the frame the service would use
     try:
         frame = grab_lores_frame(config)
     except RuntimeError as e:
@@ -491,7 +531,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"model error: {e}", file=sys.stderr)
         return 2
     if args.command == "roi":
-        return cmd_roi(config, args.out)
+        return cmd_roi(config, args.out, Path(args.config))
     if args.command == "purge":
         return cmd_purge(config)
     if args.command == "telegram-chat-id":

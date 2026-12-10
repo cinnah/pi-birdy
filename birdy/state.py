@@ -28,6 +28,13 @@ class RuntimeState:
         self.override_version = 0  # bumped on every set, so the capture loop wakes promptly
         # "Take a photo" from the web page: the capture loop takes it on its next frame.
         self.capture_requested = False
+        # "Refocus" from the web page: the capture loop runs one autofocus cycle on its next frame.
+        self.refocus_requested = False
+        # The camera found at start (capture.sensor_info) and the last focus result:
+        # "fixed" (no focus motor), "ok" or "failed"; None until known.
+        self.camera_model: str | None = None
+        self.camera_size: tuple[int, int] | None = None
+        self.camera_focus: str | None = None
 
     def update(self, **fields) -> None:
         with self._lock:
@@ -55,6 +62,17 @@ class RuntimeState:
             self.capture_requested = False
         return pending
 
+    def request_refocus(self) -> None:
+        with self._lock:
+            self.refocus_requested = True
+
+    def take_refocus_request(self) -> bool:
+        """Consume a pending "Refocus" request (True at most once per press)."""
+        with self._lock:
+            pending = self.refocus_requested
+            self.refocus_requested = False
+        return pending
+
     def camera_wanted(self, gate: DaylightGate, now: datetime) -> bool:
         """Whether the camera should run now: an unexpired override wins, else the daylight gate.
 
@@ -77,6 +95,11 @@ class RuntimeState:
                 "uptime_seconds": int(time.monotonic() - self.started_at),
                 "override": self.override,
                 "override_until": None if self.override_until is None else self.override_until.isoformat(),
+                "camera": {
+                    "model": self.camera_model,
+                    "size": None if self.camera_size is None else list(self.camera_size),
+                    "focus": self.camera_focus,
+                },
             }
 
     def lores_frame(self) -> np.ndarray | None:

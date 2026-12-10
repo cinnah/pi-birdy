@@ -256,3 +256,157 @@ def test_capture_still_passes_the_light_reading(tmp_path, meta, lux):
     sink = _Sink()
     capture._capture_still(_LuxCamera(meta), store, sink, 100)
     assert sink.events[0].lux == lux
+
+
+# --- which camera, and its focus ---
+
+@pytest.mark.parametrize("sensor_id, name", [
+    ("imx708_wide_noir", "Camera Module 3"),
+    ("imx708", "Camera Module 3"),
+    ("imx219", "Camera Module 2"),
+    ("imx296", "imx296"),
+])
+def test_camera_name(sensor_id, name):
+    assert capture.camera_name(sensor_id) == name
+
+
+ROI_169 = ((80, 45), (240, 45), (240, 135), (80, 135))
+
+
+def test_focus_window_maps_the_watch_area_into_the_sensor_crop():
+    assert capture.focus_window(ROI_169, (320, 180), (0, 0, 4608, 2592)) == (1152, 648, 2304, 1296)
+    assert capture.focus_window(ROI_169, (320, 180), (16, 0, 4608, 2592))[0] == 1168
+
+
+class _FocusCamera:
+    """The bits of Picamera2 focus_once touches."""
+
+    def __init__(self, af=True, found=True, lens=1.8):
+        self.camera_controls = {"AfMode": (0, 2, 0)} if af else {"ExposureTime": (1, 2, 3)}
+        self.camera_properties = {"ScalerCropMaximum": (0, 0, 4608, 2592)}
+        self.controls: list[dict] = []
+        self.found = found
+        self.lens = lens
+        self.cycles = 0
+
+    def set_controls(self, c):
+        self.controls.append(c)
+
+    def autofocus_cycle(self, wait=True):
+        self.cycles += 1
+        return "job"
+
+    def wait(self, job, timeout=None):
+        assert job == "job" and timeout == capture.FOCUS_TIMEOUT
+        return self.found
+
+    def capture_metadata(self):
+        return {"LensPosition": self.lens}
+
+
+@pytest.fixture
+def fake_libcamera(monkeypatch):
+    import sys
+    import types
+
+    controls = types.SimpleNamespace(
+        AfModeEnum=types.SimpleNamespace(Auto="auto"),
+        AfMeteringEnum=types.SimpleNamespace(Windows="windows"),
+    )
+    mod = types.ModuleType("libcamera")
+    mod.controls = controls
+    monkeypatch.setitem(sys.modules, "libcamera", mod)
+    return controls
+
+
+def test_focus_once_without_a_focus_motor_does_nothing():
+    cam = _FocusCamera(af=False)
+    assert capture.focus_once(cam, ROI_169, (320, 180)) is None
+    assert cam.controls == [] and cam.cycles == 0
+
+
+def test_focus_once_focuses_on_the_watch_area(fake_libcamera):
+    cam = _FocusCamera()
+    assert capture.focus_once(cam, ROI_169, (320, 180)) == 1.8
+    assert cam.controls == [{"AfMode": "auto", "AfMetering": "windows", "AfWindows": [(1152, 648, 2304, 1296)]}]
+    assert cam.cycles == 1
+
+
+def test_focus_once_raises_when_no_focus_is_found(fake_libcamera):
+    with pytest.raises(RuntimeError, match="autofocus"):
+        capture.focus_once(_FocusCamera(found=False), ROI_169, (320, 180))
+
+
+def test_run_capture_focuses_once_per_session_and_on_request(live, monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger="birdy.capture")
+    focused: list[tuple] = []
+    fail = {"on": False}
+
+    def fake_focus_once(picam2, roi, lores_size):
+        focused.append((roi, lores_size))
+        if fail["on"]:
+            raise RuntimeError("autofocus did not find focus")
+        return 2.5
+
+    @contextmanager
+    def fake_session(cfg):
+        yield object()
+
+    builds = {"n": 0}
+    real_build = capture._build_tunables
+
+    def counting_build(cfg, lores_size):
+        builds["n"] += 1
+        return real_build(cfg, lores_size)
+
+    monkeypatch.setattr(capture, "focus_once", fake_focus_once)
+    monkeypatch.setattr(capture, "camera_session", fake_session)
+    monkeypatch.setattr(capture, "_build_tunables", counting_build)
+    monkeypatch.setattr(capture, "lores_grey", lambda picam2, lores_size: np.zeros((240, 320), np.uint8))
+    monkeypatch.setattr(capture, "FRAME_INTERVAL", 0.02)
+    state = RuntimeState()
+    state.request_refocus()   # pressed before the session: the session's own focus covers it
+    stop = threading.Event()
+    t = threading.Thread(target=run_capture, args=(live, None, None, state, stop), daemon=True)
+    t.start()
+    try:
+        assert _wait(lambda: state.state == "capturing")
+        time.sleep(0.1)
+        assert len(focused) == 1 and state.camera_focus == "ok"
+        assert focused[0] == (live.get().motion.roi, live.get().camera.lores_size)
+        n_builds = builds["n"]
+        fail["on"] = True
+        state.request_refocus()
+        assert _wait(lambda: len(focused) == 2)
+        assert _wait(lambda: state.camera_focus == "failed")
+        assert _wait(lambda: builds["n"] > n_builds)      # the picture changed: a fresh detector
+        time.sleep(0.1)
+        assert len(focused) == 2 and state.state == "capturing"   # one request, one cycle; capture carries on
+    finally:
+        stop.set()
+        t.join(timeout=3.0)
+    assert not t.is_alive()
+    messages = [r.message for r in caplog.records]
+    assert "camera: focused at 2.5 dioptres" in messages
+    assert not any("camera session failed" in m for m in messages)
+
+
+def test_run_capture_camera_without_focus_motor_is_fixed(live, monkeypatch):
+    @contextmanager
+    def fake_session(cfg):
+        yield object()
+
+    monkeypatch.setattr(capture, "focus_once", lambda picam2, roi, lores_size: None)
+    monkeypatch.setattr(capture, "camera_session", fake_session)
+    monkeypatch.setattr(capture, "lores_grey", lambda picam2, lores_size: np.zeros((240, 320), np.uint8))
+    monkeypatch.setattr(capture, "FRAME_INTERVAL", 0.02)
+    state = RuntimeState()
+    stop = threading.Event()
+    t = threading.Thread(target=run_capture, args=(live, None, None, state, stop), daemon=True)
+    t.start()
+    try:
+        assert _wait(lambda: state.camera_focus == "fixed")
+    finally:
+        stop.set()
+        t.join(timeout=3.0)
+    assert not t.is_alive()

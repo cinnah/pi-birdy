@@ -7,6 +7,7 @@ import logging
 import threading
 import time
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime
 
 import numpy as np
@@ -29,6 +30,86 @@ MAX_CONSECUTIVE_FRAME_ERRORS = 50  # ~5 s at FRAME_INTERVAL
 MIN_FREE_BYTES = 500 * 1024 * 1024
 
 _low_disk_warned = False  # reset at each camera session start
+
+# libcamera sensor ids -> the names on the box. A NoIR or wide variant adds a suffix (imx708_wide_noir).
+SENSOR_NAMES = {"imx219": "Camera Module 2", "imx708": "Camera Module 3", "imx477": "HQ Camera", "ov5647": "Camera Module 1"}
+FOCUS_TIMEOUT = 10.0  # seconds; a full scan of the Camera Module 3's lens takes ~1-2 s
+
+
+@dataclass(frozen=True)
+class SensorInfo:
+    model: str                 # "Camera Module 3" (the sensor id when unknown, e.g. "imx296")
+    size: tuple[int, int]      # full sensor resolution
+    has_focus: bool            # a focus motor (AfMode is a control)
+
+
+def camera_name(sensor_id: str) -> str:
+    """'imx708_wide_noir' -> 'Camera Module 3'; unknown ids are returned as they are."""
+    return SENSOR_NAMES.get(sensor_id.split("_")[0].lower(), sensor_id)
+
+
+def sensor_info() -> SensorInfo | None:
+    """What camera is attached, or None when there is none. Opens and closes it. Pi only."""
+    from picamera2 import Picamera2  # Pi only
+
+    if not Picamera2.global_camera_info():
+        return None
+    picam2 = Picamera2()
+    try:
+        w, h = picam2.sensor_resolution
+        return SensorInfo(camera_name(str(picam2.camera_properties.get("Model", ""))),
+                          (int(w), int(h)), "AfMode" in picam2.camera_controls)
+    finally:
+        picam2.close()
+
+
+def focus_window(roi, lores_size: tuple[int, int], max_crop) -> tuple[int, int, int, int]:
+    """The ROI's bounding box as an AfWindows rectangle: fractions of the lores frame mapped
+    into `max_crop` (x, y, w, h = the camera's ScalerCropMaximum, where AfWindows live). Pure."""
+    xs, ys = [p[0] for p in roi], [p[1] for p in roi]
+    lw, lh = lores_size
+    cx, cy, cw, ch = max_crop
+    return (
+        cx + round(min(xs) / lw * cw),
+        cy + round(min(ys) / lh * ch),
+        max(1, round((max(xs) - min(xs)) / lw * cw)),
+        max(1, round((max(ys) - min(ys)) / lh * ch)),
+    )
+
+
+def focus_once(picam2, roi, lores_size: tuple[int, int]) -> float | None:
+    """One autofocus cycle on the watch area, then the lens stays. Returns the lens position
+    (dioptres) or None when the camera has no focus motor. Raises on failure/timeout.
+
+    Not continuous autofocus: it hunts on window glass and reflections. The window keeps it
+    on the feeder rather than the window frame."""
+    if "AfMode" not in picam2.camera_controls:
+        return None
+    from libcamera import controls  # Pi only
+
+    window = focus_window(roi, lores_size, picam2.camera_properties["ScalerCropMaximum"])
+    picam2.set_controls({"AfMode": controls.AfModeEnum.Auto,
+                         "AfMetering": controls.AfMeteringEnum.Windows, "AfWindows": [window]})
+    job = picam2.autofocus_cycle(wait=False)
+    if not picam2.wait(job, timeout=FOCUS_TIMEOUT):
+        raise RuntimeError("autofocus did not find focus")
+    return picam2.capture_metadata().get("LensPosition")
+
+
+def _focus(picam2, config: Config, state: RuntimeState) -> None:
+    """focus_once on the watch area, the result in `state.camera_focus`. Never raises:
+    a camera that cannot focus still takes photos."""
+    try:
+        pos = focus_once(picam2, config.motion.roi, config.camera.lores_size)
+    except Exception as e:
+        state.update(camera_focus="failed")
+        log.warning("camera: autofocus failed (%s); the lens stays where it is", e)
+        return
+    if pos is None:
+        state.update(camera_focus="fixed")
+        return
+    state.update(camera_focus="ok")
+    log.info("camera: focused at %.1f dioptres", pos)
 
 
 @contextmanager
@@ -188,6 +269,10 @@ def run_capture(
         built_from = _tunable_key(config)
         try:
             with camera_session(config) as picam2:
+                # One autofocus cycle per session (exposure has settled), then the lens stays.
+                # A refocus press from before the session is covered by this one.
+                state.take_refocus_request()
+                _focus(picam2, config, state)
                 state.update(state="capturing")
                 _low_disk_warned = False
                 state.take_capture_request()  # a press while the camera was off is stale, not a photo now
@@ -203,6 +288,13 @@ def run_capture(
                         last_gate_check = time.monotonic()
                         if not state.camera_wanted(gate, datetime.now().astimezone()):
                             break
+                    if state.take_refocus_request():
+                        # "Refocus" from the web page, on the watch area as it is now.
+                        config = dataclasses.replace(live.get(), camera=camera)
+                        _focus(picam2, config, state)
+                        # The picture changed: a fresh background (its warm-up suppresses triggers).
+                        detector, gate = _build_tunables(config, camera.lores_size)
+                        built_from = _tunable_key(config)
                     t0 = time.monotonic()
                     try:
                         frame = lores_grey(picam2, config.camera.lores_size)
