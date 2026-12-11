@@ -1125,13 +1125,27 @@ def test_visit_link_and_filter(client, store, visits):
     lone = vadd(store, visits, 600)
     vid = store.get(a).visit_id
     html = client.get("/").text
-    assert f'<a class="visit" href="/?visit={vid}">visit · 2</a>' in _tile(html, a)
-    assert 'class="visit"' not in _tile(html, lone)
+    # one heading for the visit, above its two photos; the single photo sits before it, unheaded
+    assert html.count('class="vhead"') == 1
+    head = html[html.index('<h2 class="vhead"'):]
+    head = head[:head.index("</h2>")]
+    assert "2 photos" in head and f'href="/?visit={vid}"' in head and "European Robin" in head and "20 s" in head
+    order = [html.index(f'action="/captures/{i}/delete"') for i in (lone, b, a)]
+    assert order[0] < html.index('class="vhead"') < order[1] < order[2]
+    assert "visit ·" not in html
     client.post(f"/captures/{b}/label", data={"label": "not_bird"})   # still in the visit, now a non-bird
     html = client.get(f"/?visit={vid}").text
     assert f'action="/captures/{a}/delete"' in html and f'action="/captures/{b}/delete"' in html
     assert f'action="/captures/{lone}/delete"' not in html
-    assert "<b>2</b> photos in visit" in html
+    assert "<b>2</b> photos in this visit" in html
+    assert html.count('class="vhead"') == 1 and "only this visit" not in html
+
+
+def test_visit_heading_says_when_a_view_holds_part_of_it(client, store, visits):
+    vadd(store, visits, 0)
+    vadd(store, visits, 20, row=0, species="Black Redstart", p=0.9)   # a second bird: keeps its own name
+    html = client.get("/?species=Black+Redstart").text
+    assert html.count('class="vhead"') == 1 and "1 of 2 photos" in html
     assert client.get("/?visit=abc").status_code == 422
 
 

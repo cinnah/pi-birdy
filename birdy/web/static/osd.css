@@ -194,7 +194,6 @@ select {
 }
 .stamp .bird, .stamp .you { color: var(--osd-amber); font-weight: 700; }
 .stamp .no { color: #a3aaa5; }
-.stamp a.visit { color: var(--osd); flex: none; }
 
 /* the tile's Fix panel: a burned-in bar like the publish row (fixed OSD colours in both lights) */
 /* min-width 0: the panel's long buttons wrap instead of widening the tile on a phone */

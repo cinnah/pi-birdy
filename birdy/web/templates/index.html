@@ -26,6 +26,20 @@
 
   .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 14px; }
   .stats .cam { margin-left: auto; }
+  /* a visit of several photos: a ruled heading across the grid, its photos under it; the plain
+     rule (.vend) closes it when single photos follow */
+  .vhead, .vend { grid-column: 1 / -1; margin: 10px 0 0; }
+  .vhead:first-child { margin-top: 0; }
+  .vend { border-top: 1px solid var(--rule); }
+  .vhead {
+    display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 18px; padding-top: 9px;
+    border-top: 1px solid var(--ink);
+    font: 500 12px/1.4 var(--mono); font-stretch: 87.5%; letter-spacing: 0.06em; text-transform: uppercase; color: var(--dim);
+  }
+  .vhead b { color: var(--ink); font-weight: 700; }
+  .vhead .when { font-variant-numeric: tabular-nums; }
+  .vhead .n { margin-left: auto; }
+  .vhead a { color: var(--ink); }
   .tile { display: flex; flex-direction: column; background: var(--osd-bar); outline: 1px solid var(--rule); outline-offset: 0; }
   .tile:hover { outline: 2px solid var(--ink); }
   .tile a.photo { display: block; text-decoration: none; color: inherit; }
@@ -118,6 +132,8 @@
     .lb .bar .at .m { display: none; }  /* the amber MODEL VIEW already says so */
     .lb .stamps .stamp { justify-content: space-between; font-size: 11px; }
     .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+    .vhead { font-size: 11px; letter-spacing: 0.03em; gap: 2px 12px; }
+    .vhead .n { margin-left: 0; }
     .stamp { font-size: 11px; padding: 4px 6px; font-stretch: 75%; letter-spacing: 0; }
     .filters { gap: 10px; }
     .filters select { flex: 1 1 100%; min-width: 0; order: 3; }
@@ -166,7 +182,7 @@
       <option value="{{ species }}" selected>{{ species }} (0)</option>
       {% endif %}
     </select>
-    <span class="count"><b>{{ total }}</b> photos{% if visit is not none %} in visit {{ visit }} · <a href="/">all birds</a>{% endif %}</span>
+    <span class="count"><b>{{ total }}</b> photos{% if visit is not none %} in this visit · <a href="/">all birds</a>{% endif %}</span>
   </nav>
 
   {% if captures %}
@@ -182,7 +198,19 @@
   {% endif %}
   {% endif %}
   <div class="grid">
-    {% for c in captures %}
+    {% for g in groups %}
+    {% if g.visit %}
+    {% set here_n = g.captures | length %}
+    <h2 class="vhead">
+      <span>visit</span>
+      <b>{{ g.visit.species or 'bird, no species' }}</b>
+      <span class="when">{{ g.start }}{% if g.end != g.start.split(' ')[-1] %} – {{ g.end }} · {{ g.length }}{% endif %}</span>
+      <span class="n">{% if here_n < g.size %}{{ here_n }} of {% endif %}{{ g.size }} photos{% if visit is none %} · <a href="/?visit={{ g.id }}">only this visit</a>{% endif %}</span>
+    </h2>
+    {% elif not loop.first %}
+    <div class="vend" role="separator"></div>
+    {% endif %}
+    {% for c in g.captures %}
     {% set t = c.captured_at | local_time("short") %}
     <div class="tile{{ ' junk' if c.is_bird == false else '' }}">
     <a class="photo" href="/photos/{{ c.photo }}"{% if c.thumb_path %} data-thumb="/thumbs/{{ c.thumb_path }}"{% endif %}>
@@ -202,13 +230,10 @@
         {% if c.species %}<span class="sp">{{ c.species }}</span>{% endif %}
       </div>
     </a>
-    {% set vn = sizes.get(c.visit_id, 1) if c.visit_id is not none else 1 %}
     {% set model_line = c.manual_at and c.model_species %}
     {% set model_text = ('model: ' ~ c.model_species ~ ((' ' ~ ((c.model_species_confidence * 100) | round(0) | int) ~ '%') if c.model_species_confidence is not none else '')) if model_line else '' %}
-    {% if model_line or vn > 1 %}
-    {# outside the photo link: a link can't hold the visit link #}
-    {% set visit_link %}{% if vn > 1 %}<a class="visit" href="/?visit={{ c.visit_id }}">visit · {{ vn }}</a>{% endif %}{% endset %}
-    <div class="stamp extra"><span class="sp model">{{ model_text }}</span><span>{{ visit_link }}</span></div>
+    {% if model_line %}
+    <div class="stamp extra"><span class="sp model">{{ model_text }}</span></div>
     {% endif %}
     <div class="acts">
     {% if publishing %}
@@ -244,6 +269,7 @@
     </form>
     </div>
     </div>
+    {% endfor %}
     {% endfor %}
   </div>
   <datalist id="species-names">{% for n in species_names %}<option value="{{ n }}">{% endfor %}</datalist>

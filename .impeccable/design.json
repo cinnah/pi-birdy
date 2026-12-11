@@ -1,6 +1,6 @@
 {
   "schemaVersion": 2,
-  "generatedAt": "2026-11-26T10:46:19+00:00",
+  "generatedAt": "2026-12-11T16:27:01+00:00",
   "title": "Design System: Birdy",
   "extensions": {
     "colorMeta": {
@@ -342,6 +342,10 @@
         "displayName": "OSD Strip",
         "purpose": "Sticky top strip: nav, lamp, score, clock."
       },
+      "field-phone": {
+        "displayName": "Field on a phone",
+        "purpose": "A text field a phone types into (the Fix panel's species field at 640px and below); under 16px iOS Safari zooms the page on focus."
+      },
       "key": {
         "displayName": "Key",
         "purpose": "The birdy.toml key, units, captions."
@@ -467,6 +471,14 @@
       "description": "Capture tile with the burned-in trail-cam info bar; identical in both lights.",
       "html": "<a class=\"ds-tile\" href=\"#\"><div class=\"ds-img\"></div><div class=\"ds-stamp\"><span>10-04 18:44:00</span><span class=\"ds-bird\">bird 88%</span></div><div class=\"ds-stamp\"><span>mot 572</span><span>Eurasian Blue Tit</span></div></a>",
       "css": ":host{--ground:#0c0d0c;--ink:#f2f2ee;--dim:#9aa39d;--rule:#2b2f2c;--rule-strong:#4a504b;--seg-off:#232724;--signal:#ffb000;--primary:#ffb000;--on-primary:#0c0d0c;--rec:#ff4d3d;--field:#101210;--sel-bg:#f2f2ee;--sel-fg:#0c0d0c;--osd:#f2f2ee;--osd-amber:#ffb000;--osd-bar:#0c0d0c;--mono:'Martian Mono',ui-monospace,'SF Mono',Menlo,monospace;--sans:system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;} .ds-tile{display:block;width:220px;text-decoration:none;color:inherit;background:var(--osd-bar);outline:1px solid var(--rule)}.ds-tile:hover,.ds-tile:focus-visible{outline:2px solid var(--ink)}.ds-img{aspect-ratio:4/3;background:linear-gradient(135deg,#3a4a3a,#6a7a5a)}.ds-stamp{display:flex;justify-content:space-between;gap:8px;padding:5px 7px;background:var(--osd-bar);color:var(--osd);font:500 11px/1.3 var(--mono);font-stretch:81%;letter-spacing:.03em;text-transform:uppercase;white-space:nowrap}.ds-stamp+.ds-stamp{padding-top:0}.ds-bird{color:var(--osd-amber);font-weight:700}"
+    },
+    {
+      "name": "Visit Heading",
+      "kind": "custom",
+      "refersTo": "",
+      "description": "Heads the photos of one visit in the grid: a 1px ink rule across the grid, then one mono line with the species, first–last time, length, photo count and a link to that visit alone. A visit is named by its time, never by a number.",
+      "html": "<h2 class=\"ds-vhead\"><span>visit</span><b>European Robin</b><span class=\"ds-when\">11/12 14:42:55 – 14:44:28 · 1 min 33 s</span><span class=\"ds-n\">7 photos · <a href=\"#\">only this visit</a></span></h2>",
+      "css": ":host{--ground:#0c0d0c;--ink:#f2f2ee;--dim:#9aa39d;--rule:#2b2f2c;--rule-strong:#4a504b;--seg-off:#232724;--signal:#ffb000;--primary:#ffb000;--on-primary:#0c0d0c;--rec:#ff4d3d;--field:#101210;--sel-bg:#f2f2ee;--sel-fg:#0c0d0c;--osd:#f2f2ee;--osd-amber:#ffb000;--osd-bar:#0c0d0c;--mono:'Martian Mono',ui-monospace,'SF Mono',Menlo,monospace;--sans:system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;} .ds-vhead{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 18px;margin:0;padding-top:9px;border-top:1px solid var(--ink);background:var(--ground);color:var(--dim);font:500 12px/1.4 var(--mono);font-stretch:87.5%;letter-spacing:.06em;text-transform:uppercase}.ds-vhead b{color:var(--ink);font-weight:700}.ds-when{font-variant-numeric:tabular-nums}.ds-n{margin-left:auto}.ds-vhead a{color:var(--ink);text-underline-offset:3px}.ds-vhead a:hover{text-decoration-thickness:2px}.ds-vhead a:focus-visible{outline:2px solid var(--ink);outline-offset:2px}"
     },
     {
       "name": "Walk Test Meter",

@@ -45,6 +45,8 @@ _TIME_FORMATS = {
     "full": "%d/%m/%Y %H:%M:%S",
     "short": "%d/%m %H:%M:%S",
     "minute": "%d/%m %H:%M",
+    "clock": "%H:%M:%S",
+    "day": "%Y-%m-%d",
 }
 
 
@@ -63,6 +65,31 @@ def _local_time(dt: datetime | str | None, fmt: str = "full") -> str:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     return dt.astimezone().strftime(_TIME_FORMATS[fmt])
+
+
+def _visit_groups(captures: list, visits: dict) -> list[dict]:
+    """The grid's photos as runs, in page order: each run of neighbours from one visit of several
+    photos (`visits`: {id: (Visit, photo count)}) is a group with that visit's times; the photos
+    between such runs (one-photo visits, non-birds) form a group with `visit` None."""
+    groups: list[dict] = []
+    for c in captures:
+        vid = c.visit_id if c.visit_id in visits else None
+        if not groups or groups[-1]["id"] != vid:
+            group = {"id": vid, "visit": None, "captures": []}
+            if vid is not None:
+                v, n = visits[vid]
+                start, end = v.started_at, v.ended_at
+                same_day = _local_time(start, "day") == _local_time(end, "day")
+                secs = max(0, int((end - start).total_seconds()))
+                group.update(
+                    visit=v, size=n,
+                    start=_local_time(start, "short"),
+                    end=_local_time(end, "clock" if same_day else "short"),
+                    length=f"{secs // 60} min {secs % 60:02d} s" if secs >= 60 else f"{secs} s",
+                )
+            groups.append(group)
+        groups[-1]["captures"].append(c)
+    return groups
 
 
 def create_app(
@@ -225,18 +252,21 @@ def create_app(
         page = min(max(1, page), pages)
         captures = store.list_captures(filter, limit=PAGE_SIZE, offset=(page - 1) * PAGE_SIZE, species=species,
                                        visit=visit)
+        sizes = store.visit_sizes(list({c.visit_id for c in captures if c.visit_id is not None}))
+        # visits of several photos get a heading in the grid; a one-photo visit is just a photo
+        shown = {vid: (v, n) for vid, n in sizes.items() if n > 1 and (v := store.get_visit(vid)) is not None}
         return templates.TemplateResponse(
             request,
             "index.html",
             {
                 "captures": captures,
+                "groups": _visit_groups(captures, shown),
                 "filter": filter,
                 "page": page,
                 "pages": pages,
                 "total": total,
                 "species": species,
                 "visit": visit,
-                "sizes": store.visit_sizes(list({c.visit_id for c in captures if c.visit_id is not None})),
                 "species_names": _species_names(summary),
                 "species_rows": summary,
                 "status": status_payload(),
