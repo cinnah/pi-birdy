@@ -105,6 +105,8 @@ shots_per_visit = 0               # live; DSLR shots per visit at most (0-50; 0 
                                   # bird photos no more than visits.gap_seconds apart.
 second_looks = 30                 # live; DSLR shots per local day, at most, for photos the Pi's bird check turned down
                                   # (0-500; 0 = never): the DSLR takes a frame anyway and a bird found in it makes
-                                  # the photo a bird. At most one every 10 s; daily_cap still holds over all shots.
+                                  # the photo a bird. Only for motion where the DSLR has found birds before (learned
+                                  # from its finds), at most one every 10 s, and the wait doubles (up to 10 min) after
+                                  # each frame with no bird in it; daily_cap still holds over all shots.
 auto_shutter = false              # live; set the shutter speed before each shot from the Pi camera's light reading
                                   # (1/500 in good light down to 1/60); the DSLR must be in Tv (shutter priority) mode

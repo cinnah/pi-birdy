@@ -923,15 +923,106 @@ def non_birds_at(store, live, dslr, seconds_ago, clf=None):
     return p
 
 
+def non_birds_at_with(p, store, seconds_ago):
+    now = fresh()
+    for s in seconds_ago:
+        ev = add_at(store, now - timedelta(seconds=s))
+        p.process(ev.capture_id, ev.path, ev.captured_at)
+    return p
+
+
 def test_second_looks_are_spaced(store, live, monkeypatch):
     second_looks(live, 30)
     dslr = FakeDslr()
     p = non_birds_at(store, live, dslr, [3, 2, 1])
     assert len(dslr.shots) == 1                      # the next two came within SECOND_LOOK_GAP
-    p._second_at -= pipeline_module.SECOND_LOOK_GAP
+    p._second_at -= p._second_gap
     ev = add_at(store, fresh())
     p.process(ev.capture_id, ev.path, ev.captured_at)
     assert len(dslr.shots) == 2
+
+
+def test_a_second_look_that_finds_nothing_doubles_the_wait_and_a_find_resets_it(store, live):
+    """2026-12-11: the sun's flare in the Pi frame cost 10 empty frames in 4 minutes."""
+    second_looks(live, 30)
+    gap = pipeline_module.SECOND_LOOK_GAP
+    clf, dslr = StagedClassifier(bird=False, dslr_bird=0.0), FakeDslr()
+    p = non_birds_at(store, live, dslr, [1], clf)
+    assert p._second_gap == 2 * gap
+    p._second_at -= gap                              # the old wait is no longer enough
+    p = non_birds_at_with(p, store, [1])
+    assert len(dslr.shots) == 1
+    p._second_at -= gap
+    non_birds_at_with(p, store, [1])
+    assert len(dslr.shots) == 2 and p._second_gap == 4 * gap
+    for _ in range(10):
+        p._second_look_done(False)
+    assert p._second_gap == pipeline_module.SECOND_LOOK_GAP_MAX
+    clf.dslr_bird = 0.7                              # the next one finds a bird
+    p._second_at = float("-inf")
+    non_birds_at_with(p, store, [1])
+    assert len(dslr.shots) == 3 and p._second_gap == gap
+
+
+BOWL = (0.55, 0.78, 0.08, 0.08)      # where the 50D's birds trigger motion in the Pi frame
+FLARE = (0.64, 0.52, 0.06, 0.07)     # the sun's flare on 2026-12-11
+LIGHT = (0.30, 0.50, 0.41, 0.42)     # a change of light: centred on the bowl's band, far too large
+
+
+def test_feeder_zone_needs_enough_found_birds_and_holds_only_bird_sized_motion_there():
+    assert pipeline_module.feeder_zone([BOWL] * (pipeline_module.ZONE_MIN - 1)) is None
+    boxes = [(0.40 + 0.01 * i, 0.74 + 0.004 * i, 0.08, 0.08) for i in range(30)]
+    zone = pipeline_module.feeder_zone(boxes)
+    assert zone.holds(BOWL) and zone.holds((0.37, 0.75, 0.06, 0.03))     # just outside the birds, within the margin
+    assert not zone.holds(FLARE) and not zone.holds(LIGHT)
+    assert not zone.holds((0.05, 0.78, 0.08, 0.08))
+
+
+def test_dslr_bird_motion_boxes_are_those_of_birds_found_in_the_frame(store, live):
+    assert store.dslr_bird_motion_boxes() == []
+    c = run_one(store, live, StagedClassifier(), FakeDslr(), fresh())          # found, but no motion box
+    when = fresh() - timedelta(seconds=2)
+    cid = add_photo(store, when, motion_box=BOWL)
+    Pipeline(store, StagedClassifier(), live, dslr=FakeDslr()).process(cid, store.photo_path_for(when)[0], when, BOWL)
+    when = fresh() - timedelta(seconds=1)
+    miss = add_photo(store, when, motion_box=FLARE)                             # a bird the frame did not show
+    Pipeline(store, StagedClassifier(dslr_bird=0.0), live, dslr=FakeDslr()).process(
+        miss, store.photo_path_for(when)[0], when, FLARE)
+    assert store.dslr_bird_motion_boxes() == [pytest.approx(BOWL)]
+
+
+def test_a_second_look_only_where_the_extra_camera_has_found_birds(store, live, monkeypatch):
+    monkeypatch.setattr(pipeline_module, "SECOND_LOOK_GAP", 0.0)
+    old = fresh() - timedelta(hours=2)
+    for i in range(pipeline_module.ZONE_MIN):                 # history: birds found at the bowl
+        cid = add_photo(store, old + timedelta(seconds=i), motion_box=BOWL)
+        store.store_verdict(cid, is_bird=True, confidence=0.9, species=None, species_confidence=None,
+                            dslr_path="x_eos.jpg", dslr_box=(0.4, 0.6, 0.2, 0.2))
+        store.write_final(cid, is_bird=True, confidence=0.9, species=None, species_confidence=None)
+    second_looks(live, 30)
+    dslr = FakeDslr()
+    p = Pipeline(store, StagedClassifier(bird=False, dslr_bird=0.0), live, dslr=dslr)
+    p._second_look_done = lambda found: None                  # the wait is another test's subject
+
+    def shot_for(box):
+        when, before = fresh(), len(dslr.shots)
+        cid = add_photo(store, when, motion_box=box)
+        p.process(cid, store.photo_path_for(when)[0], when, box)
+        return len(dslr.shots) - before
+
+    assert shot_for(FLARE) == 0 and shot_for(LIGHT) == 0
+    assert shot_for(BOWL) == 1
+    assert shot_for(None) == 1                                # no motion box: nothing to go by
+
+
+def test_with_too_few_found_birds_every_turned_down_photo_may_get_a_second_look(store, live):
+    second_looks(live, 30)
+    dslr = FakeDslr()
+    p = Pipeline(store, StagedClassifier(bird=False, dslr_bird=0.0), live, dslr=dslr)
+    when = fresh()
+    cid = add_photo(store, when, motion_box=FLARE)
+    p.process(cid, store.photo_path_for(when)[0], when, FLARE)
+    assert len(dslr.shots) == 1
 
 
 def test_second_looks_stop_at_the_days_limit(store, live, monkeypatch, caplog):

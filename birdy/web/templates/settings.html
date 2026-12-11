@@ -546,7 +546,7 @@
     {{ num("dslr_shots_per_visit", "dslr.shots_per_visit", "Shots per visit, at most",
            xcam.The ~ " fires for the first bird photos of a visit only, to spare its shutter; the later photos of that visit keep the Pi photo. 0 = every bird photo.", 0, 50, 1, "/visit") }}
     {{ num("dslr_second_looks", "dslr.second_looks", "Second looks per day, at most",
-           "When the Pi camera's bird check says no, " ~ xcam.the ~ " takes a frame anyway, and a bird found in it makes the photo a bird. For birds the Pi photo is too dark or soft to show. At most one every 10 seconds. 0 = never.", 0, 500, 1, "/day") }}
+           "When the Pi camera's bird check says no, " ~ xcam.the ~ " takes a frame anyway, and a bird found in it makes the photo a bird. For birds the Pi photo is too dark or soft to show. Only for movement in the part of the picture where it has found birds before, and it waits longer after each frame with no bird in it. 0 = never.", 0, 500, 1, "/day") }}
   </section>
 
   <section class="part" id="gallery" aria-labelledby="gallery-h">

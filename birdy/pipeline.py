@@ -14,15 +14,13 @@ import logging
 import queue
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import cv2
 import numpy as np
-
-from dataclasses import replace
 
 from birdy.classifier import Classifier, Verdict
 from birdy.dslr import (
@@ -52,6 +50,52 @@ DSLR_BIRD_MIN = 0.4
 # Second looks (dslr.second_looks): the extra camera's frame for a photo the bird check turned down.
 # At most one every this many seconds, so a minute of wind in the leaves costs 6 shots, not 20.
 SECOND_LOOK_GAP = 10.0
+# Each second look that finds no bird doubles the wait before the next, up to this; one that finds
+# a bird puts it back to SECOND_LOOK_GAP. Noise the zone lets through then costs ~10 shots an hour.
+SECOND_LOOK_GAP_MAX = 600.0
+# A second look is only worth a shot where the extra camera can see a bird: the part of the Pi
+# frame where the motion was every time it found one. Learned from the newest ZONE_BOXES such
+# captures, used from ZONE_MIN on (before that every turned-down photo may get a look).
+# Measured 2026-12-11 on 159 found birds: motion centres x 0.34-0.77, y 0.63-0.88, boxes up to
+# 0.19 x 0.15; the 12 missed Black Redstart photos sat at y 0.77-0.80, and the sun's flare, which
+# cost 10 empty frames in 4 minutes, at y 0.55 or in boxes 0.4 x 0.4.
+ZONE_BOXES = 200
+ZONE_MIN = 20
+ZONE_MARGIN = 0.05            # of the frame, around the middle 96 % of the centres
+ZONE_SIZE_FACTOR = 1.5        # a box this much larger than a bird's is a change of light
+ZONE_REFRESH = 600.0
+
+
+@dataclass(frozen=True)
+class Zone:
+    """Where in the Pi frame (fractions) motion has meant a bird in the extra camera's frame."""
+    x0: float
+    y0: float
+    x1: float
+    y1: float
+    max_w: float
+    max_h: float
+
+    def holds(self, box: NormBox) -> bool:
+        x, y, w, h = box
+        cx, cy = x + w / 2, y + h / 2
+        return (self.x0 <= cx <= self.x1 and self.y0 <= cy <= self.y1
+                and w <= self.max_w and h <= self.max_h)
+
+
+def feeder_zone(boxes: list[NormBox]) -> Zone | None:
+    """The zone from the motion boxes of captures the extra camera found a bird for; None when
+    there are too few to tell. The outer 2 % on each side are left out (a bird in flight, a
+    second bird), then `ZONE_MARGIN` is added."""
+    if len(boxes) < ZONE_MIN:
+        return None
+    b = np.asarray(boxes, dtype=float)
+    cx, cy = b[:, 0] + b[:, 2] / 2, b[:, 1] + b[:, 3] / 2
+    (x0, x1), (y0, y1) = np.percentile(cx, [2, 98]), np.percentile(cy, [2, 98])
+    return Zone(
+        float(x0) - ZONE_MARGIN, float(y0) - ZONE_MARGIN, float(x1) + ZONE_MARGIN, float(y1) + ZONE_MARGIN,
+        float(np.percentile(b[:, 2], 98)) * ZONE_SIZE_FACTOR, float(np.percentile(b[:, 3], 98)) * ZONE_SIZE_FACTOR,
+    )
 
 
 @dataclass(frozen=True)
@@ -119,6 +163,11 @@ class Pipeline:
         self._second_count = 0
         self._second_at = float("-inf")
         self._second_logged = False
+        # The wait before the next one (doubles after a look that found nothing), and the zone
+        # of the Pi frame a photo's motion must be in, with when it was last read from the store.
+        self._second_gap = SECOND_LOOK_GAP
+        self._zone: Zone | None = None
+        self._zone_at = float("-inf")
         self._sweep_interval = sweep_interval
         self._tick_interval = tick_interval
         self._next_tick = time.monotonic()
@@ -241,7 +290,7 @@ class Pipeline:
         rel = dslr_rel(path.relative_to(self._store.photos_dir))
         age = (datetime.now(timezone.utc) - captured_at).total_seconds()
         if not (v.is_bird or manual):
-            return self._second_look(capture_id, rel, age, crop, v, cfg, lux)
+            return self._second_look(capture_id, rel, age, crop, v, cfg, lux, motion_box)
         # Asked for every bird, fresh or not: it also follows where one visit ends and the next begins.
         within_limit = self._visit_allows_shot(captured_at, cfg) if v.is_bird else True
         if age <= FRESH_SECONDS:
@@ -255,15 +304,23 @@ class Pipeline:
             return FirstLook(crop, v, rel if took is not None else None, took or 0.0)
         return FirstLook(crop, v, rel if (self._store.photos_dir / rel).is_file() else None)
 
-    def _second_look(self, capture_id: int, rel: Path, age: float, crop: CropBox, v: Verdict, cfg, lux) -> FirstLook:
-        """A photo the bird check turned down: while fresh and within `dslr.second_looks`, the extra
-        camera takes a frame anyway and the slow stage looks for the bird in it. Why: 2026-12-11,
+    def _second_look(
+        self, capture_id: int, rel: Path, age: float, crop: CropBox, v: Verdict, cfg, lux,
+        motion_box: NormBox | None = None,
+    ) -> FirstLook:
+        """A photo the bird check turned down: while fresh, within `dslr.second_looks` and with its
+        motion where the extra camera has found birds (`Zone`), the extra camera takes a frame
+        anyway and the slow stage looks for the bird in it. Why: 2026-12-11,
         a Black Redstart sat on the feeder for a minute; the Pi photos were dark and soft, the bird
         check said no to all 12 (0.00-0.18), and on the one frame the extra camera took it scored 0.74."""
         if age > FRESH_SECONDS:               # after a restart: the frame already taken for it, if any
             on_disk = (self._store.photos_dir / rel).is_file()
             return FirstLook(crop, v, rel if on_disk else None, second=on_disk)
         if not self._second_look_allowed(cfg):
+            return FirstLook(crop, v, None)
+        zone = self._feeder_zone()
+        if zone is not None and motion_box is not None and not zone.holds(motion_box):
+            log.debug("capture %d: no second look, the motion is not where birds are found", capture_id)
             return FirstLook(crop, v, None)
         self._second_at = time.monotonic()    # a failed try waits too: a camera that is off is not asked every 3 s
         took = self._dslr_shot(capture_id, rel, cfg, lux)
@@ -274,9 +331,25 @@ class Pipeline:
                  capture_id, v.confidence, age, self._second_count)
         return FirstLook(crop, v, rel, took, second=True)
 
+    def _feeder_zone(self) -> Zone | None:
+        """The zone, read again from the store every `ZONE_REFRESH` seconds (birds found since
+        then move it; a failed read keeps the old one)."""
+        if time.monotonic() - self._zone_at >= ZONE_REFRESH:
+            self._zone_at = time.monotonic()
+            try:
+                self._zone = feeder_zone(self._store.dslr_bird_motion_boxes(ZONE_BOXES))
+            except Exception:
+                log.exception("could not read where the extra camera has found birds")
+        return self._zone
+
+    def _second_look_done(self, found: bool) -> None:
+        """The slow stage's answer: a miss doubles the wait before the next second look."""
+        self._second_gap = SECOND_LOOK_GAP if found else min(self._second_gap * 2, SECOND_LOOK_GAP_MAX)
+
     def _second_look_allowed(self, cfg) -> bool:
         """`dslr.second_looks` per local day (0 = never; in memory, so a restart starts a new count;
-        `dslr.daily_cap` still holds over all shots), and `SECOND_LOOK_GAP` between two."""
+        `dslr.daily_cap` still holds over all shots), and the wait between two: `SECOND_LOOK_GAP`,
+        doubled by every look that found no bird."""
         limit = cfg.dslr.second_looks
         if not limit:
             return False
@@ -288,7 +361,7 @@ class Pipeline:
                 self._second_logged = True
                 log.info("no more second looks by the extra camera today (%d taken)", self._second_count)
             return False
-        return time.monotonic() - self._second_at >= SECOND_LOOK_GAP
+        return time.monotonic() - self._second_at >= self._second_gap
 
     def _visit_allows_shot(self, captured_at: datetime, cfg) -> bool:
         """`dslr.shots_per_visit` (0 = no limit): whether this bird photo may still get a frame.
@@ -324,6 +397,8 @@ class Pipeline:
                     v = replace(v, is_bird=True, confidence=max(v.confidence, score))
             else:
                 log.info("capture %d: extra camera %.2f s, no bird in frame", capture_id, first.took)
+            if first.second:
+                self._second_look_done(box is not None)
             del frame                         # ~45 MB for a 15 MP frame; the crop is a copy
         if not v.is_bird:                     # a second look that found nothing: the frame is kept like any unused one
             return clf.prediction(v, [], None), (str(rel) if rel is not None else None), None

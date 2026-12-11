@@ -666,6 +666,15 @@ class Store:
             "SELECT * FROM captures WHERE status = 'done' AND is_bird IS NULL ORDER BY id LIMIT ?", (limit,)
         )
 
+    def dslr_bird_motion_boxes(self, limit: int = 200) -> list[tuple[float, float, float, float]]:
+        """The Pi motion boxes (fractions of the lores frame) of the newest captures whose bird the
+        extra camera found in its own frame: where in the Pi frame a second look is worth a shot.
+        Final birds only, so a find a person marked 'not a bird' teaches nothing."""
+        return [tuple(r) for r in self._rows(
+            "SELECT motion_x, motion_y, motion_w, motion_h FROM captures"
+            " WHERE dslr_x IS NOT NULL AND motion_x IS NOT NULL AND is_bird = 1 ORDER BY id DESC LIMIT ?", (limit,)
+        )]
+
     def mark_checked(self, capture_id: int) -> None:
         self._write("UPDATE captures SET species_checked = 1, detector_checked = 1 WHERE id = ?", (capture_id,))
 
