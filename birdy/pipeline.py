@@ -22,6 +22,8 @@ from typing import TYPE_CHECKING
 import cv2
 import numpy as np
 
+from dataclasses import replace
+
 from birdy.classifier import Classifier, Verdict
 from birdy.dslr import (
     EXPOSURE_K_DEFAULT, DslrError, adapt_exposure_k, box_in_frame, dslr_rel, frame_brightness, pick_shutter,
@@ -47,6 +49,9 @@ FRESH_SECONDS = 10.0   # the DSLR only fires for a Pi photo this recent: never f
 # 0.21 (a leaf, which at 0.2 replaced capture 6077's Pi photo with an empty frame), the 20 with a
 # bird at least 0.61 in their best tile; a real bird can score as low as 0.26 in the whole region.
 DSLR_BIRD_MIN = 0.4
+# Second looks (dslr.second_looks): the extra camera's frame for a photo the bird check turned down.
+# At most one every this many seconds, so a minute of wind in the leaves costs 6 shots, not 20.
+SECOND_LOOK_GAP = 10.0
 
 
 @dataclass(frozen=True)
@@ -67,6 +72,7 @@ class FirstLook:
     verdict: Verdict
     dslr_rel: Path | None       # the extra camera's frame for this capture, relative to photos/ (None = none taken)
     took: float = 0.0           # seconds the shot took (0 for a frame found on disk)
+    second: bool = False        # a second look: the bird check said no, the frame decides
 
 
 class Pipeline:
@@ -107,6 +113,12 @@ class Pipeline:
         # photos it belongs to began (in memory: a restart starts a new count).
         self._last_bird_at: datetime | None = None
         self._visit_shots = 0
+        # dslr.second_looks: the local day being counted, the shots taken on it, when the last
+        # one was tried (monotonic), and whether the day's limit has been logged.
+        self._second_day = None
+        self._second_count = 0
+        self._second_at = float("-inf")
+        self._second_logged = False
         self._sweep_interval = sweep_interval
         self._tick_interval = tick_interval
         self._next_tick = time.monotonic()
@@ -226,10 +238,10 @@ class Pipeline:
         clf = self._classifier
         crop = crop_box(motion_box, cfg.motion.roi, self._lores_size)
         v = clf.verdict(clf.load_crop(path, crop.bbox, crop.pad), cfg.classifier.threshold)
-        if not (v.is_bird or manual):
-            return FirstLook(crop, v, None)
         rel = dslr_rel(path.relative_to(self._store.photos_dir))
         age = (datetime.now(timezone.utc) - captured_at).total_seconds()
+        if not (v.is_bird or manual):
+            return self._second_look(capture_id, rel, age, crop, v, cfg, lux)
         # Asked for every bird, fresh or not: it also follows where one visit ends and the next begins.
         within_limit = self._visit_allows_shot(captured_at, cfg) if v.is_bird else True
         if age <= FRESH_SECONDS:
@@ -242,6 +254,41 @@ class Pipeline:
                 self._visit_shots += v.is_bird
             return FirstLook(crop, v, rel if took is not None else None, took or 0.0)
         return FirstLook(crop, v, rel if (self._store.photos_dir / rel).is_file() else None)
+
+    def _second_look(self, capture_id: int, rel: Path, age: float, crop: CropBox, v: Verdict, cfg, lux) -> FirstLook:
+        """A photo the bird check turned down: while fresh and within `dslr.second_looks`, the extra
+        camera takes a frame anyway and the slow stage looks for the bird in it. Why: 2026-12-11,
+        a Black Redstart sat on the feeder for a minute; the Pi photos were dark and soft, the bird
+        check said no to all 12 (0.00-0.18), and on the one frame the extra camera took it scored 0.74."""
+        if age > FRESH_SECONDS:               # after a restart: the frame already taken for it, if any
+            on_disk = (self._store.photos_dir / rel).is_file()
+            return FirstLook(crop, v, rel if on_disk else None, second=on_disk)
+        if not self._second_look_allowed(cfg):
+            return FirstLook(crop, v, None)
+        self._second_at = time.monotonic()    # a failed try waits too: a camera that is off is not asked every 3 s
+        took = self._dslr_shot(capture_id, rel, cfg, lux)
+        if took is None:
+            return FirstLook(crop, v, None)
+        self._second_count += 1
+        log.info("capture %d: bird check %.2f, second look by the extra camera %.1f s after the photo (%d today)",
+                 capture_id, v.confidence, age, self._second_count)
+        return FirstLook(crop, v, rel, took, second=True)
+
+    def _second_look_allowed(self, cfg) -> bool:
+        """`dslr.second_looks` per local day (0 = never; in memory, so a restart starts a new count;
+        `dslr.daily_cap` still holds over all shots), and `SECOND_LOOK_GAP` between two."""
+        limit = cfg.dslr.second_looks
+        if not limit:
+            return False
+        today = datetime.now().astimezone().date()
+        if today != self._second_day:
+            self._second_day, self._second_count, self._second_logged = today, 0, False
+        if self._second_count >= limit:
+            if not self._second_logged:
+                self._second_logged = True
+                log.info("no more second looks by the extra camera today (%d taken)", self._second_count)
+            return False
+        return time.monotonic() - self._second_at >= SECOND_LOOK_GAP
 
     def _visit_allows_shot(self, captured_at: datetime, cfg) -> bool:
         """`dslr.shots_per_visit` (0 = no limit): whether this bird photo may still get a frame.
@@ -260,7 +307,7 @@ class Pipeline:
         Returns (prediction, DSLR path relative to photos/ or None, bird box in the DSLR frame or None)."""
         clf = self._classifier
         v, rel = first.verdict, first.dslr_rel
-        if not v.is_bird:
+        if not v.is_bird and not (first.second and rel is not None):
             if rel is not None:
                 log.info("capture %d: extra camera %.2f s (by hand, not a bird)", capture_id, first.took)
             return clf.prediction(v, [], None), (str(rel) if rel is not None else None), None
@@ -273,9 +320,13 @@ class Pipeline:
             if box is not None:
                 species_rgb = species_crop(frame, box)
                 log.info("capture %d: extra camera %.2f s, bird %.2f", capture_id, first.took, score)
+                if not v.is_bird:             # a second look: the frame overrules the Pi photo's "no"
+                    v = replace(v, is_bird=True, confidence=max(v.confidence, score))
             else:
                 log.info("capture %d: extra camera %.2f s, no bird in frame", capture_id, first.took)
             del frame                         # ~45 MB for a 15 MP frame; the crop is a copy
+        if not v.is_bird:                     # a second look that found nothing: the frame is kept like any unused one
+            return clf.prediction(v, [], None), (str(rel) if rel is not None else None), None
         if species_rgb is None:
             species_rgb = clf.load_crop(path, first.crop.bbox, first.crop.pad)
         top, emb = clf.name(species_rgb)

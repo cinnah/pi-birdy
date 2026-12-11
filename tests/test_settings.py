@@ -136,6 +136,7 @@ FORM = {
     "dslr_region": "0, 0, 1, 1",
     "dslr_daily_cap": "200",
     "dslr_shots_per_visit": "0",
+    "dslr_second_looks": "30",
 }
 
 

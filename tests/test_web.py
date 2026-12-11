@@ -257,6 +257,7 @@ def _base_form():
         "dslr_region": "0, 0, 1, 1",
         "dslr_daily_cap": "200",
         "dslr_shots_per_visit": "0",
+        "dslr_second_looks": "30",
     }
 
 
@@ -1603,3 +1604,10 @@ def test_a_failed_update_shows_its_log_escaped(store, state, live, config_path):
     assert "<pre" in page and "&lt;script&gt;alert(1)&lt;/script&gt;" in page and "<script>alert(1)" not in page
     c, _ = _updater_client(store, state, live, config_path)
     assert "The last update failed" not in c.get("/settings").text
+
+
+def test_settings_page_saves_the_second_looks_limit(client, live):
+    assert 'name="dslr_second_looks"' in client.get("/settings").text
+    r = post_settings(client, dslr_second_looks="0")
+    assert r.status_code in (200, 303) and live.get().dslr.second_looks == 0
+    assert post_settings(client, dslr_second_looks="501").status_code == 422

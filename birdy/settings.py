@@ -56,6 +56,7 @@ FIELD_KEYS = {
     "dslr_region": "dslr.region",
     "dslr_daily_cap": "dslr.daily_cap",
     "dslr_shots_per_visit": "dslr.shots_per_visit",
+    "dslr_second_looks": "dslr.second_looks",
 }
 
 
@@ -98,6 +99,7 @@ class SettingsPatch:
     dslr_daily_cap: int
     dslr_auto_shutter: bool
     dslr_shots_per_visit: int = 0
+    dslr_second_looks: int = 30
 
 
 def _plain(value):
@@ -180,6 +182,7 @@ def apply_patch(data: dict, patch: SettingsPatch) -> dict:
     data.setdefault("dslr", {}).update(
         enabled=patch.dslr_enabled, region=list(patch.dslr_region), daily_cap=patch.dslr_daily_cap,
         auto_shutter=patch.dslr_auto_shutter, shots_per_visit=patch.dslr_shots_per_visit,
+        second_looks=patch.dslr_second_looks,
     )
     return data
 
@@ -325,4 +328,5 @@ def parse_settings_form(form: Mapping[str, str]) -> SettingsPatch:
         dslr_region=_region(form),
         dslr_daily_cap=_num(form, "dslr_daily_cap", int),
         dslr_shots_per_visit=_num(form, "dslr_shots_per_visit", int),
+        dslr_second_looks=_num(form, "dslr_second_looks", int),
     )

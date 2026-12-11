@@ -462,6 +462,7 @@ def test_dslr_defaults(tmp_path):
     assert cfg.dslr.region == (0.0, 0.0, 1.0, 1.0)
     assert cfg.dslr.daily_cap == 200
     assert cfg.dslr.shots_per_visit == 0      # no limit
+    assert cfg.dslr.second_looks == 30
 
 
 def test_dslr_values(tmp_path):
@@ -480,6 +481,8 @@ def test_dslr_values(tmp_path):
     "daily_cap = 1.5",
     "shots_per_visit = -1",
     "shots_per_visit = 51",
+    "second_looks = -1",
+    "second_looks = 501",
     "shots_per_visit = 1.5",
     'enabled = "yes"',
 ])

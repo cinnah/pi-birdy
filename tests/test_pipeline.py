@@ -13,6 +13,7 @@ from birdy.classifier import Prediction, Verdict
 from birdy.detector import Detection
 from birdy.dslr import DslrError, dslr_rel
 from birdy.motion import BBox, roi_bbox
+import birdy.pipeline as pipeline_module
 from birdy.pipeline import MotionEvent, Pipeline
 from birdy.publish import Publisher
 from tests.helpers import add_photo
@@ -880,10 +881,90 @@ def test_dslr_fires_once_for_a_fresh_bird_and_becomes_the_photo(store, live):
     assert c.has_embedding
 
 
-def test_dslr_never_fires_for_a_non_bird(store, live):
+def second_looks(live, n):
+    cfg = live.get()
+    live.replace(dataclasses.replace(cfg, dslr=dataclasses.replace(cfg.dslr, enabled=True, second_looks=n)))
+
+
+def test_dslr_never_fires_for_a_non_bird_with_second_looks_off(store, live):
+    second_looks(live, 0)
     clf, dslr = StagedClassifier(bird=False), FakeDslr()
     c = run_one(store, live, clf, dslr, fresh())
     assert dslr.shots == [] and clf.named == [] and c.dslr_path is None and c.is_bird is False
+
+
+def test_a_second_look_makes_a_bird_of_a_photo_the_bird_check_turned_down(store, live, caplog):
+    """2026-12-11: a Black Redstart on the feeder for a minute, 12 dark Pi photos, all 'not a bird'."""
+    second_looks(live, 30)
+    clf, dslr = StagedClassifier(bird=False), FakeDslr()
+    with caplog.at_level(logging.INFO, logger="birdy.pipeline"):
+        c = run_one(store, live, clf, dslr, fresh())
+    assert len(dslr.shots) == 1 and c.is_bird is True and c.confidence == pytest.approx(0.7)
+    assert c.photo == c.dslr_path and c.dslr_box is not None and c.dslr_main is False
+    assert clf.named == [(480, 480)] and c.has_embedding          # named from the frame
+    assert c.visit_id is not None
+    assert f"capture {c.id}: bird check 0.10, second look by the extra camera" in caplog.text
+
+
+def test_a_second_look_that_finds_nothing_leaves_a_non_bird_with_its_frame(store, live):
+    second_looks(live, 30)
+    clf, dslr = StagedClassifier(bird=False, dslr_bird=0.0), FakeDslr()
+    c = run_one(store, live, clf, dslr, fresh())
+    assert len(dslr.shots) == 1 and c.is_bird is False and clf.named == []
+    assert c.dslr_path is not None and c.dslr_box is None and c.photo == c.path
+
+
+def non_birds_at(store, live, dslr, seconds_ago, clf=None):
+    p = Pipeline(store, clf or StagedClassifier(bird=False, dslr_bird=0.0), live, dslr=dslr)
+    now = fresh()
+    for s in seconds_ago:
+        ev = add_at(store, now - timedelta(seconds=s))
+        p.process(ev.capture_id, ev.path, ev.captured_at)
+    return p
+
+
+def test_second_looks_are_spaced(store, live, monkeypatch):
+    second_looks(live, 30)
+    dslr = FakeDslr()
+    p = non_birds_at(store, live, dslr, [3, 2, 1])
+    assert len(dslr.shots) == 1                      # the next two came within SECOND_LOOK_GAP
+    p._second_at -= pipeline_module.SECOND_LOOK_GAP
+    ev = add_at(store, fresh())
+    p.process(ev.capture_id, ev.path, ev.captured_at)
+    assert len(dslr.shots) == 2
+
+
+def test_second_looks_stop_at_the_days_limit(store, live, monkeypatch, caplog):
+    second_looks(live, 2)
+    monkeypatch.setattr(pipeline_module, "SECOND_LOOK_GAP", 0.0)
+    dslr = FakeDslr()
+    with caplog.at_level(logging.INFO, logger="birdy.pipeline"):
+        non_birds_at(store, live, dslr, [4, 3, 2, 1])
+    assert len(dslr.shots) == 2
+    assert caplog.text.count("no more second looks by the extra camera today (2 taken)") == 1
+
+
+def test_a_failed_second_look_is_not_counted_and_the_photo_stays_a_non_bird(store, live, monkeypatch):
+    second_looks(live, 1)
+    monkeypatch.setattr(pipeline_module, "SECOND_LOOK_GAP", 0.0)
+    dslr = FakeDslr(fail=True)
+    p = non_birds_at(store, live, dslr, [2])
+    dslr.fail = False
+    ev = add_at(store, fresh())
+    p.process(ev.capture_id, ev.path, ev.captured_at)
+    assert len(dslr.shots) == 2 and store.get(ev.capture_id).dslr_path is not None
+
+
+def test_no_second_look_for_an_old_photo_but_its_frame_on_disk_is_used(store, live):
+    second_looks(live, 30)
+    clf, dslr = StagedClassifier(bird=False), FakeDslr()
+    old = run_one(store, live, clf, dslr, fresh() - timedelta(minutes=5))
+    assert dslr.shots == [] and old.is_bird is False and old.dslr_path is None
+    ev = add_at(store, fresh() - timedelta(minutes=4))          # stopped between the shot and the look
+    cv2.imwrite(str(eos_file(store, ev)), np.zeros((800, 1200, 3), np.uint8))
+    Pipeline(store, clf, live, dslr=dslr).process(ev.capture_id, ev.path, ev.captured_at)
+    c = store.get(ev.capture_id)
+    assert dslr.shots == [] and c.is_bird is True and c.photo == c.dslr_path
 
 
 def test_dslr_does_not_fire_for_a_stale_bird(store, live):
