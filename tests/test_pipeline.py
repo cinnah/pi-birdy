@@ -1002,7 +1002,7 @@ def test_a_second_look_only_where_the_extra_camera_has_found_birds(store, live, 
     second_looks(live, 30)
     dslr = FakeDslr()
     p = Pipeline(store, StagedClassifier(bird=False, dslr_bird=0.0), live, dslr=dslr)
-    p._second_look_done = lambda found: None                  # the wait is another test's subject
+    p._second_look_done = lambda *a: None                     # the wait is another test's subject
 
     def shot_for(box):
         when, before = fresh(), len(dslr.shots)
@@ -1483,3 +1483,76 @@ def test_a_failed_shot_does_not_use_up_the_visit_limit(store, live):
     dslr.fail = False
     p.process(b.capture_id, b.path, b.captured_at)
     assert store.get(a.capture_id).dslr_path is None and store.get(b.capture_id).dslr_path
+
+
+# Second looks and dslr.shots_per_visit. Measured 2026-12-11, the first afternoon of second looks:
+# with the limit at 5, three visits got 7, 8 and 6 frames, because second looks were not counted.
+
+def second_look_birds_at(store, live, monkeypatch, seconds_ago, dslr, dslr_bird=0.7):
+    """One pipeline, a photo the bird check turns down at each of `seconds_ago` before now, with
+    no wait between second looks; the pipeline."""
+    monkeypatch.setattr(pipeline_module, "SECOND_LOOK_GAP", 0.0)
+    p = Pipeline(store, StagedClassifier(bird=False, dslr_bird=dslr_bird), live, dslr=dslr)
+    return non_birds_at_with(p, store, seconds_ago)
+
+
+def both_limits(live, per_visit, gap=60):
+    visit_limit(live, per_visit, gap)
+    second_looks(live, 30)
+
+
+def test_second_looks_that_find_the_bird_count_towards_shots_per_visit(store, live, monkeypatch, caplog):
+    both_limits(live, 2)
+    dslr = FakeDslr()
+    with caplog.at_level(logging.INFO, logger="birdy.pipeline"):
+        second_look_birds_at(store, live, monkeypatch, [3, 2, 1], dslr)
+    assert len(dslr.shots) == 2
+    last = store.get(3)                              # the third photo
+    assert last.dslr_path is None and last.is_bird is False
+    assert f"capture {last.id}: no second look, 2 extra-camera shots this visit already" in caplog.text
+
+
+def test_a_second_look_counts_in_a_visit_the_bird_check_started(store, live, monkeypatch):
+    both_limits(live, 2)
+    monkeypatch.setattr(pipeline_module, "SECOND_LOOK_GAP", 0.0)
+    clf, dslr = StagedClassifier(), FakeDslr()
+    p = Pipeline(store, clf, live, dslr=dslr)
+    non_birds_at_with(p, store, [4])                 # a bird photo: shot 1
+    clf.bird = False
+    non_birds_at_with(p, store, [3])                 # turned down, second look: shot 2
+    non_birds_at_with(p, store, [2])                 # turned down: the visit has its two
+    clf.bird = True
+    non_birds_at_with(p, store, [1])                 # and so has a bird photo
+    assert len(dslr.shots) == 2
+
+
+def test_a_second_look_inside_a_visit_counts_even_when_it_finds_nothing(store, live, monkeypatch):
+    both_limits(live, 2)
+    monkeypatch.setattr(pipeline_module, "SECOND_LOOK_GAP", 0.0)
+    clf, dslr = StagedClassifier(), FakeDslr()
+    p = Pipeline(store, clf, live, dslr=dslr)
+    non_birds_at_with(p, store, [3])                 # a bird photo: shot 1
+    clf.bird, clf.dslr_bird = False, 0.0
+    non_birds_at_with(p, store, [2, 1])              # one more frame for this visit, then none
+    assert len(dslr.shots) == 2
+
+
+def test_second_looks_that_find_nothing_outside_a_visit_are_not_held_by_shots_per_visit(store, live, monkeypatch):
+    both_limits(live, 1)
+    dslr = FakeDslr()
+    second_look_birds_at(store, live, monkeypatch, [3, 2, 1], dslr, dslr_bird=0.0)
+    assert len(dslr.shots) == 3                      # no bird, no visit: only the second-look rules apply
+
+
+def test_second_looks_start_counting_again_with_the_next_visit(store, live, monkeypatch):
+    both_limits(live, 1, gap=5)
+    dslr = FakeDslr()
+    second_look_birds_at(store, live, monkeypatch, [9, 8, 1], dslr)     # the third comes past the gap
+    assert len(dslr.shots) == 2
+
+
+def test_shots_per_visit_zero_does_not_hold_second_looks(store, live, monkeypatch):
+    both_limits(live, 0)
+    dslr = FakeDslr()
+    second_look_birds_at(store, live, monkeypatch, [4, 3, 2, 1], dslr)
+    assert len(dslr.shots) == 4

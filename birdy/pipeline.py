@@ -117,6 +117,7 @@ class FirstLook:
     dslr_rel: Path | None       # the extra camera's frame for this capture, relative to photos/ (None = none taken)
     took: float = 0.0           # seconds the shot took (0 for a frame found on disk)
     second: bool = False        # a second look: the bird check said no, the frame decides
+    counted: bool = False       # a second look already counted towards dslr.shots_per_visit when it fired
 
 
 class Pipeline:
@@ -154,9 +155,11 @@ class Pipeline:
         self._claimed: set[int] = set()
         self._claim_lock = threading.Lock()
         # dslr.shots_per_visit: the newest bird photo seen and the shots since the run of bird
-        # photos it belongs to began (in memory: a restart starts a new count).
+        # photos it belongs to began (in memory: a restart starts a new count). Both threads
+        # write them: the shutter thread for a shot, the pipeline thread for a second look's find.
         self._last_bird_at: datetime | None = None
         self._visit_shots = 0
+        self._visit_lock = threading.Lock()
         # dslr.second_looks: the local day being counted, the shots taken on it, when the last
         # one was tried (monotonic), and whether the day's limit has been logged.
         self._second_day = None
@@ -228,7 +231,7 @@ class Pipeline:
                 crop = crop_box(motion_box, cfg.motion.roi, self._lores_size)
                 pred = self._classifier.classify(path, crop.bbox, threshold=cfg.classifier.threshold, pad=crop.pad)
             else:
-                pred, dslr_path, dslr_box = self._name_bird(capture_id, path, first, cfg)
+                pred, dslr_path, dslr_box = self._name_bird(capture_id, path, first, cfg, captured_at)
         except Exception:
             log.exception("classification failed for %s", path)
             self._fail(capture_id, path)
@@ -290,7 +293,7 @@ class Pipeline:
         rel = dslr_rel(path.relative_to(self._store.photos_dir))
         age = (datetime.now(timezone.utc) - captured_at).total_seconds()
         if not (v.is_bird or manual):
-            return self._second_look(capture_id, rel, age, crop, v, cfg, lux, motion_box)
+            return self._second_look(capture_id, rel, age, crop, v, cfg, lux, motion_box, captured_at)
         # Asked for every bird, fresh or not: it also follows where one visit ends and the next begins.
         within_limit = self._visit_allows_shot(captured_at, cfg) if v.is_bird else True
         if age <= FRESH_SECONDS:
@@ -300,19 +303,24 @@ class Pipeline:
             took = self._dslr_shot(capture_id, rel, cfg, lux)
             if took is not None:              # the number to watch: a bird leaves within seconds
                 log.info("capture %d: extra camera fired %.1f s after the photo", capture_id, age)
-                self._visit_shots += v.is_bird
+                with self._visit_lock:
+                    self._visit_shots += v.is_bird
             return FirstLook(crop, v, rel if took is not None else None, took or 0.0)
         return FirstLook(crop, v, rel if (self._store.photos_dir / rel).is_file() else None)
 
     def _second_look(
         self, capture_id: int, rel: Path, age: float, crop: CropBox, v: Verdict, cfg, lux,
-        motion_box: NormBox | None = None,
+        motion_box: NormBox | None = None, captured_at: datetime | None = None,
     ) -> FirstLook:
         """A photo the bird check turned down: while fresh, within `dslr.second_looks` and with its
         motion where the extra camera has found birds (`Zone`), the extra camera takes a frame
         anyway and the slow stage looks for the bird in it. Why: 2026-12-11,
         a Black Redstart sat on the feeder for a minute; the Pi photos were dark and soft, the bird
-        check said no to all 12 (0.00-0.18), and on the one frame the extra camera took it scored 0.74."""
+        check said no to all 12 (0.00-0.18), and on the one frame the extra camera took it scored 0.74.
+        `dslr.shots_per_visit` holds here too: during a visit (a bird photo no more than
+        `visits.gap_seconds` before this one) the look is one of the visit's shots, found or not,
+        and is not taken once the visit has its number. Outside a visit it is counted when the
+        slow stage finds the bird, which is what starts the visit (`_second_look_done`)."""
         if age > FRESH_SECONDS:               # after a restart: the frame already taken for it, if any
             on_disk = (self._store.photos_dir / rel).is_file()
             return FirstLook(crop, v, rel if on_disk else None, second=on_disk)
@@ -322,14 +330,21 @@ class Pipeline:
         if zone is not None and motion_box is not None and not zone.holds(motion_box):
             log.debug("capture %d: no second look, the motion is not where birds are found", capture_id)
             return FirstLook(crop, v, None)
+        in_visit, shots = self._visit_state(captured_at, cfg)
+        if in_visit and cfg.dslr.shots_per_visit and shots >= cfg.dslr.shots_per_visit:
+            log.info("capture %d: no second look, %d extra-camera shots this visit already", capture_id, shots)
+            return FirstLook(crop, v, None)
         self._second_at = time.monotonic()    # a failed try waits too: a camera that is off is not asked every 3 s
         took = self._dslr_shot(capture_id, rel, cfg, lux)
         if took is None:
             return FirstLook(crop, v, None)
+        if in_visit:
+            with self._visit_lock:
+                self._visit_shots += 1
         self._second_count += 1
         log.info("capture %d: bird check %.2f, second look by the extra camera %.1f s after the photo (%d today)",
                  capture_id, v.confidence, age, self._second_count)
-        return FirstLook(crop, v, rel, took, second=True)
+        return FirstLook(crop, v, rel, took, second=True, counted=in_visit)
 
     def _feeder_zone(self) -> Zone | None:
         """The zone, read again from the store every `ZONE_REFRESH` seconds (birds found since
@@ -342,9 +357,32 @@ class Pipeline:
                 log.exception("could not read where the extra camera has found birds")
         return self._zone
 
-    def _second_look_done(self, found: bool) -> None:
-        """The slow stage's answer: a miss doubles the wait before the next second look."""
+    def _second_look_done(self, found: bool, captured_at: datetime | None = None, counted: bool = False) -> None:
+        """The slow stage's answer: a miss doubles the wait before the next second look. A find
+        is a bird photo like any other for `dslr.shots_per_visit`: it starts or carries on the
+        visit, and its shot is counted unless it already was when it fired."""
         self._second_gap = SECOND_LOOK_GAP if found else min(self._second_gap * 2, SECOND_LOOK_GAP_MAX)
+        if found and captured_at is not None:
+            with self._visit_lock:
+                self._bird_photo_at(captured_at, self._live.get().visits.gap_seconds)
+                self._visit_shots += not counted
+
+    def _bird_photo_at(self, captured_at: datetime, gap_seconds: float) -> None:
+        """A bird photo for the visit count (the lock is held): one more than `gap_seconds`
+        after the newest starts a new visit."""
+        last = self._last_bird_at
+        if last is None or (captured_at - last).total_seconds() > gap_seconds:
+            self._visit_shots = 0
+        self._last_bird_at = captured_at if last is None else max(last, captured_at)
+
+    def _visit_state(self, captured_at: datetime | None, cfg) -> tuple[bool, int]:
+        """For a photo the bird check turned down: whether a visit is going on at its time, and
+        the visit's shots so far."""
+        with self._visit_lock:
+            last = self._last_bird_at
+            if captured_at is None or last is None:
+                return False, 0
+            return (captured_at - last).total_seconds() <= cfg.visits.gap_seconds, self._visit_shots
 
     def _second_look_allowed(self, cfg) -> bool:
         """`dslr.second_looks` per local day (0 = never; in memory, so a restart starts a new count;
@@ -367,14 +405,12 @@ class Pipeline:
         """`dslr.shots_per_visit` (0 = no limit): whether this bird photo may still get a frame.
         The shot comes before the photo has a visit, so a visit is counted here the way `Visits`
         forms one: bird photos no more than `visits.gap_seconds` apart."""
-        last = self._last_bird_at
-        if last is None or (captured_at - last).total_seconds() > cfg.visits.gap_seconds:
-            self._visit_shots = 0
-        self._last_bird_at = captured_at if last is None else max(last, captured_at)
         limit = cfg.dslr.shots_per_visit
-        return not limit or self._visit_shots < limit
+        with self._visit_lock:
+            self._bird_photo_at(captured_at, cfg.visits.gap_seconds)
+            return not limit or self._visit_shots < limit
 
-    def _name_bird(self, capture_id: int, path: Path, first: FirstLook, cfg):
+    def _name_bird(self, capture_id: int, path: Path, first: FirstLook, cfg, captured_at: datetime | None = None):
         """The slow stage after a first look: the species from the extra camera's frame when the
         detector finds the bird in it, else from the Pi crop.
         Returns (prediction, DSLR path relative to photos/ or None, bird box in the DSLR frame or None)."""
@@ -398,7 +434,7 @@ class Pipeline:
             else:
                 log.info("capture %d: extra camera %.2f s, no bird in frame", capture_id, first.took)
             if first.second:
-                self._second_look_done(box is not None)
+                self._second_look_done(box is not None, captured_at, first.counted)
             del frame                         # ~45 MB for a 15 MP frame; the crop is a copy
         if not v.is_bird:                     # a second look that found nothing: the frame is kept like any unused one
             return clf.prediction(v, [], None), (str(rel) if rel is not None else None), None

@@ -102,7 +102,8 @@ region = [0.0, 0.0, 1.0, 1.0]     # live; x, y, w, h (fractions of the DSLR fram
 daily_cap = 200                   # live; DSLR shots per local day (1-2000), a guard for the shutter
 shots_per_visit = 0               # live; DSLR shots per visit at most (0-50; 0 = every bird photo): the first bird
                                   # photos of a visit get a frame, the later ones keep the Pi photo. A visit here is
-                                  # bird photos no more than visits.gap_seconds apart.
+                                  # bird photos no more than visits.gap_seconds apart. Second looks taken during a
+                                  # visit count too, and none is taken once the visit has its number.
 second_looks = 30                 # live; DSLR shots per local day, at most, for photos the Pi's bird check turned down
                                   # (0-500; 0 = never): the DSLR takes a frame anyway and a bird found in it makes
                                   # the photo a bird. Only for motion where the DSLR has found birds before (learned
